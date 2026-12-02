@@ -55,37 +55,28 @@ async function fetchHealth(device, host) {
     return null;
   }
 
-  const api = new MikroTikAPI({
-    host,
-    port: device.api_port || 8728,
-    user: device.api_username,
-    password: decryptSecret(device.api_password),
-    timeout: 5000
-  });
-
   try {
-    await api.connect();
-    const loginResult = await api.login();
-    if (!loginResult.success) {
-      api.close();
-      return { error: loginResult.error || 'API login failed (check credentials)' };
-    }
+    return await MikroTikAPI.withConnection({
+      host,
+      port: device.api_port || 8728,
+      user: device.api_username,
+      password: decryptSecret(device.api_password),
+      timeout: 5000
+    }, async (api) => {
+      const resource = await api.cmd(['/system/resource/print']);
+      const identity = await api.cmd(['/system/identity/print']);
+      const activeUsers = await countActiveUsers(api);
 
-    const resource = await api.cmd(['/system/resource/print']);
-    const identity = await api.cmd(['/system/identity/print']);
-    const activeUsers = await countActiveUsers(api);
-    api.close();
-
-    return {
-      cpu_load: resource.attributes && resource.attributes['cpu-load'] ? resource.attributes['cpu-load'] : null,
-      uptime: resource.attributes && resource.attributes['uptime'] ? resource.attributes['uptime'] : null,
-      version: resource.attributes && resource.attributes['version'] ? resource.attributes['version'] : null,
-      board_name: resource.attributes && resource.attributes['board-name'] ? resource.attributes['board-name'] : null,
-      identity: identity.attributes && identity.attributes['name'] ? identity.attributes['name'] : null,
-      active_users: activeUsers
-    };
+      return {
+        cpu_load: resource.attributes && resource.attributes['cpu-load'] ? resource.attributes['cpu-load'] : null,
+        uptime: resource.attributes && resource.attributes['uptime'] ? resource.attributes['uptime'] : null,
+        version: resource.attributes && resource.attributes['version'] ? resource.attributes['version'] : null,
+        board_name: resource.attributes && resource.attributes['board-name'] ? resource.attributes['board-name'] : null,
+        identity: identity.attributes && identity.attributes['name'] ? identity.attributes['name'] : null,
+        active_users: activeUsers
+      };
+    });
   } catch (err) {
-    try { api.close(); } catch (_) {}
     return { error: err.message };
   }
 }
@@ -94,15 +85,11 @@ async function countActiveUsers(api) {
   let count = 0;
   try {
     const hotspot = await api.cmd(['/ip/hotspot/active/print']);
-    if (hotspot.attributes && hotspot.attributes.count) {
-      count += parseInt(hotspot.attributes.count, 10) || 0;
-    }
+    count += hotspot.records ? hotspot.records.length : 0;
   } catch (_) {}
   try {
     const pppoe = await api.cmd(['/ip/ppp/active/print']);
-    if (pppoe.attributes && pppoe.attributes.count) {
-      count += parseInt(pppoe.attributes.count, 10) || 0;
-    }
+    count += pppoe.records ? pppoe.records.length : 0;
   } catch (_) {}
   return count;
 }
