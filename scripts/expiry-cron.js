@@ -37,6 +37,11 @@ const STALE_SESSION_MINUTES = parseInt(process.env.STALE_SESSION_MINUTES, 10) ||
 const EXPIRY_WARN_DAYS = parseInt(process.env.EXPIRY_WARN_DAYS, 10) || 3;
 const AUTO_RENEW_WINDOW_DAYS = parseInt(process.env.AUTO_RENEW_WINDOW_DAYS, 10) || 3;
 
+// Optional tenant scoping for multi-tenant deployments. When set, only
+// customers/devices in this tenant are processed; when unset, all tenants
+// are processed (single-tenant backward compatibility).
+const TENANT_ID = process.env.TENANT_ID || null;
+
 const pool = new Pool({ connectionString: DATABASE_URL });
 const walletService = new WalletService(pool);
 const notificationService = new NotificationService({
@@ -56,13 +61,19 @@ async function sweepStaleSessions(now) {
   // Sessions whose router stopped sending Interim-Updates entirely.
   // Auth sends Acct-Interim-Interval, so a live session refreshes
   // updated_at frequently; 30 missed updates = dead.
+  const params = [now, STALE_SESSION_MINUTES];
+  let tenantFilter = '';
+  if (TENANT_ID) {
+    tenantFilter = ' AND tenant_id = $3';
+    params.push(TENANT_ID);
+  }
   const result = await pool.query(`
     UPDATE sessions
     SET is_active = false, stop_time = $1, terminate_cause = 'Stale-Timeout', updated_at = $1
     WHERE is_active = true
       AND updated_at < $1 - ($2 * interval '1 minute')
-    RETURNING id, session_id
-  `, [now, STALE_SESSION_MINUTES]);
+      ${tenantFilter}
+  `, params);
   if (result.rowCount > 0) {
     console.log(`🧹 Closed ${result.rowCount} stale session(s) (no update for ${STALE_SESSION_MINUTES}+ min)`);
   }
@@ -72,17 +83,33 @@ async function sweepStaleSessions(now) {
 // 2. Auto-renewal from prepaid wallet
 // ---------------------------------------------------------------------------
 async function autoRenew(now) {
+  const params = [now, AUTO_RENEW_WINDOW_DAYS];
+  let tenantFilter = '';
+  if (TENANT_ID) {
+    tenantFilter = ' AND c.tenant_id = $3';
+    params.push(TENANT_ID);
+  }
   const candidates = await pool.query(`
     SELECT c.id, c.tenant_id, c.username, c.credit_balance,
-           p.id AS plan_id, p.name AS plan_name, p.price, p.currency
+           p.id AS plan_id, p.name AS plan_name, p.price, p.currency, p.billing_cycle
     FROM customers c
     JOIN plans p ON c.plan_id = p.id
     WHERE c.auto_renew = true
       AND c.status = 'active'
       AND c.expiry_date IS NOT NULL
       AND c.expiry_date > $1
-      AND c.expiry_date <= $1 + ($2 * interval '1 day')
-  `, [now, AUTO_RENEW_WINDOW_DAYS]);
+      -- Window is capped at the billing cycle so a renewed daily plan
+      -- (new expiry = old + 1 day) never re-qualifies on the next run.
+      AND c.expiry_date <= $1 + LEAST(($2 * interval '1 day'),
+            CASE p.billing_cycle
+              WHEN 'daily' THEN interval '1 day'
+              WHEN 'weekly' THEN interval '1 week'
+              WHEN 'monthly' THEN interval '1 month'
+              WHEN 'yearly' THEN interval '1 year'
+              ELSE ($2 * interval '1 day')
+            END)
+      ${tenantFilter}
+  `, params);
 
   let renewed = 0;
   for (const c of candidates.rows) {
@@ -99,7 +126,8 @@ async function autoRenew(now) {
         customerId: c.id,
         planPrice: c.price,
         tenantId: c.tenant_id,
-        invoiceId: invoice.id
+        invoiceId: invoice.id,
+        billingCycle: c.billing_cycle
       });
 
       if (result.success) {
@@ -123,6 +151,12 @@ async function autoRenew(now) {
 // 3. Expiry warnings (deduped: one per customer per 20h)
 // ---------------------------------------------------------------------------
 async function sendExpiryWarnings(now) {
+  const params = [now, EXPIRY_WARN_DAYS];
+  let tenantFilter = '';
+  if (TENANT_ID) {
+    tenantFilter = ' AND c.tenant_id = $3';
+    params.push(TENANT_ID);
+  }
   const expiring = await pool.query(`
     SELECT c.id, c.username, c.email, c.tenant_id, c.expiry_date
     FROM customers c
@@ -131,7 +165,8 @@ async function sendExpiryWarnings(now) {
       AND c.expiry_date IS NOT NULL
       AND c.expiry_date > $1
       AND c.expiry_date <= $1 + ($2 * interval '1 day')
-  `, [now, EXPIRY_WARN_DAYS]);
+      ${tenantFilter}
+  `, params);
 
   let sent = 0;
   for (const c of expiring.rows) {
@@ -166,8 +201,14 @@ async function sendExpiryWarnings(now) {
 // 4. Suspension + RADIUS disconnect
 // ---------------------------------------------------------------------------
 async function suspendExpired(now) {
+  const params = [now];
+  let tenantFilter = '';
+  if (TENANT_ID) {
+    tenantFilter = ' AND c.tenant_id = $2';
+    params.push(TENANT_ID);
+  }
   const toSuspend = await pool.query(`
-    SELECT DISTINCT c.id, c.username, c.expiry_date, c.grace_period_days, c.status
+    SELECT DISTINCT c.id, c.username, c.expiry_date, c.grace_period_days, c.status, c.tenant_id
     FROM customers c
     LEFT JOIN invoices i ON i.customer_id = c.id AND i.status IN ('unpaid', 'overdue')
     WHERE c.status = 'active'
@@ -176,7 +217,8 @@ async function suspendExpired(now) {
          AND c.expiry_date + COALESCE(c.grace_period_days, 3) * interval '1 day' <= $1)
         OR (i.due_date IS NOT NULL AND i.due_date < $1)
       )
-  `, [now]);
+      ${tenantFilter}
+  `, params);
 
   console.log(`🔍 Found ${toSuspend.rows.length} customer(s) to suspend`);
 
@@ -234,14 +276,21 @@ async function suspendExpired(now) {
 // 5. Overdue invoices
 // ---------------------------------------------------------------------------
 async function markOverdue(now) {
+  const params = [now];
+  let tenantFilter = '';
+  if (TENANT_ID) {
+    tenantFilter = ' AND tenant_id = $2';
+    params.push(TENANT_ID);
+  }
   const overdueResult = await pool.query(`
     UPDATE invoices
     SET status = 'overdue'
     WHERE status = 'unpaid'
       AND due_date IS NOT NULL
       AND due_date < $1
+      ${tenantFilter}
     RETURNING id, customer_id
-  `, [now]);
+  `, params);
 
   if (overdueResult.rows.length > 0) {
     console.log(`📋 Marked ${overdueResult.rows.length} invoice(s) as overdue`);

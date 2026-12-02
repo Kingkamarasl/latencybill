@@ -31,6 +31,11 @@ if (!DATABASE_URL) {
 // if ping/API fail (NAT/CGNAT, ICMP blocked).
 const RADIUS_STALE_MINUTES = parseInt(process.env.RADIUS_STALE_MINUTES, 10) || 5;
 
+// Optional tenant scoping for multi-tenant deployments. When set, only
+// devices in this tenant are polled; when unset, all tenants are processed
+// (single-tenant backward compatibility).
+const TENANT_ID = process.env.TENANT_ID || null;
+
 const pool = new Pool({ connectionString: DATABASE_URL });
 
 /**
@@ -112,8 +117,10 @@ async function resolveAlerts(device) {
 async function run() {
   console.log('🔍 Health monitor starting...');
 
+  const params = TENANT_ID ? [TENANT_ID] : [];
   const result = await pool.query(
-    'SELECT * FROM mikrotik_devices WHERE is_active = true'
+    `SELECT * FROM mikrotik_devices WHERE is_active = true${TENANT_ID ? ' AND tenant_id = $1' : ''}`,
+    params
   );
   const devices = result.rows;
 
