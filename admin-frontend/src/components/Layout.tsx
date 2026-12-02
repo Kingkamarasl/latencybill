@@ -45,6 +45,7 @@ export default function Layout() {
       <nav className="nav">
         <span className="brand">NetBill <span className="muted">· Platform Admin</span></span>
         <NavLink to="/" end>Dashboard</NavLink>
+        {me?.permissions.includes('tenants.view') && <NavLink to="/tenants">Tenants</NavLink>}
         <NavLink to="/staff">Staff</NavLink>
         <NavLink to="/roles">Roles</NavLink>
         {me?.permissions.includes('audit.view') && <NavLink to="/audit">Audit</NavLink>}

@@ -26,8 +26,9 @@ const {
 const { createRateLimiter } = require('../../lib/enrollment-service');
 const { makePlatformGuards } = require('./guards');
 const { registerPlatformAuditRoutes } = require('./audit');
+const { registerPlatformTenantRoutes } = require('./tenants');
 
-function createPlatformAdminRouter({ authService, rbac, featureFlags, config, auditService = null }) {
+function createPlatformAdminRouter({ authService, rbac, featureFlags, config, auditService = null, tenantsService = null }) {
   const router = express.Router();
 
   const loginLimiter = createRateLimiter({ windowMs: 900000, max: 20, message: 'Too many login attempts — try again later' });
@@ -171,6 +172,11 @@ function createPlatformAdminRouter({ authService, rbac, featureFlags, config, au
   // --- audit trail (stage 2): /audit, /audit/export, /audit/verify --------------------
   if (auditService) {
     registerPlatformAuditRoutes(router, { auditService, guards });
+  }
+
+  // --- tenant management (stage 3): list, Tenant 360, actions, impersonation -----------
+  if (tenantsService) {
+    registerPlatformTenantRoutes(router, { tenantsService, guards, featureFlags });
   }
 
   // --- errors -------------------------------------------------------------------------

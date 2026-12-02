@@ -203,6 +203,11 @@ function authenticateToken(req, res, next) {
 
   jwt.verify(token, JWT_SECRET, (err, user) => {
     if (err) return res.sendStatus(403);
+    // Impersonation sessions (platform staff viewing a tenant) are strictly
+    // read-only regardless of the route's own role guards.
+    if (isBlockedImpersonationRequest(user, req.method)) {
+      return res.status(403).json({ error: 'Impersonation sessions are read-only' });
+    }
     req.user = user;
     next();
   });
@@ -257,39 +262,50 @@ console.log('🔑 Auth V2 (signup/cookie sessions): mounted (flag: tenant_signup
 // ---------------------------------------------------------------------------
 const { PlatformAuthService, platformCfg } = require('./lib/platform-auth');
 const { PlatformAuditService } = require('./lib/platform-audit');
+const { PlatformTenantsService } = require('./lib/platform-tenants');
+const { isBlockedImpersonationRequest } = require('./lib/impersonation');
 const { RbacService } = require('./lib/rbac');
 const { createPlatformAdminRouter } = require('./routes/platform/auth');
 
 const platformConfig = platformCfg();
 const platformAuditService = new PlatformAuditService(pool);
+// Single audit sink for the whole platform realm (staff auth + tenant actions).
+const platformAuditSink = async (entry) => {
+  const req = entry.req;
+  await platformAuditService.log({
+    actorType: 'platform_staff',
+    actorId: entry.actorId,
+    actorEmail: entry.actorEmail,
+    action: entry.action,
+    entityType: entry.entityType,
+    entityId: entry.entityId,
+    tenantId: entry.tenantId,
+    reason: entry.reason,
+    before: entry.before,
+    after: entry.after,
+    ipAddress: req ? authClientIp(req) : null,
+    userAgent: req && req.get ? req.get('User-Agent') : (req && req.headers ? req.headers['user-agent'] || null : null)
+  });
+};
 const platformAuthService = new PlatformAuthService({
   pool,
   config: platformConfig,
   // Platform-realm actions go to the append-only hash-chained platform_audit_log
   // (migration 006) — NOT the tenant audit_log.
-  audit: async (entry) => {
-    const req = entry.req;
-    await platformAuditService.log({
-      actorType: 'platform_staff',
-      actorId: entry.actorId,
-      actorEmail: entry.actorEmail,
-      action: entry.action,
-      entityType: entry.entityType,
-      entityId: entry.entityId,
-      reason: entry.reason,
-      before: entry.before,
-      after: entry.after,
-      ipAddress: req ? authClientIp(req) : null,
-      userAgent: req && req.get ? req.get('User-Agent') : (req && req.headers ? req.headers['user-agent'] || null : null)
-    });
-  }
+  audit: platformAuditSink
+});
+const platformTenantsService = new PlatformTenantsService({
+  pool,
+  config: platformConfig,
+  audit: platformAuditSink
 });
 const rbacService = new RbacService(pool);
 app.use('/api/platform', createPlatformAdminRouter({
   authService: platformAuthService, rbac: rbacService, featureFlags,
-  config: platformConfig, auditService: platformAuditService
+  config: platformConfig, auditService: platformAuditService,
+  tenantsService: platformTenantsService
 }));
-console.log('🛡️ Platform Admin (staff realm + RBAC + audit trail): mounted (flag: platform_admin)');
+console.log('🛡️ Platform Admin (staff realm + RBAC + audit + tenants): mounted (flag: platform_admin)');
 
 // ===========================================================================
 app.post('/api/auth/login', async (req, res) => {

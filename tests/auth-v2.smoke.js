@@ -219,7 +219,14 @@ function makeFakeDb() {
       if (!sess) return { rows: [] };
       const u = db.users.find((x) => x.id === sess.user_id);
       if (!u) return { rows: [] };
-      return { rows: [{ session_id: sess.id, session_expires_at: sess.expires_at, ...clone(u) }] };
+      const t = db.tenants.find((x) => x.id === u.tenant_id);
+      return {
+        rows: [{
+          session_id: sess.id, session_expires_at: sess.expires_at, ...clone(u),
+          tenant_is_active: t ? t.is_active : true,
+          tenant_subscription_status: t ? t.subscription_status : 'active'
+        }]
+      };
     }
     if (s.includes('SELECT id, user_agent, ip_address, created_at, last_seen_at, expires_at')) {
       return {
@@ -545,6 +552,22 @@ function fakeFlags(enabled) {
     check('listSessions returns active sessions', sessions.length >= 1);
     await service.revokeSession(sessAuth.user, sessAuth.sessionId);
     check('revoked session no longer resolves', (await service.userBySessionToken(login.sessionToken)) === null);
+
+    // --- Platform-side tenant suspension (platform-admin stage 3) --------------------
+    // (clear the lock set by the brute-force test above so login reaches the tenant check)
+    const ownerRow = db.users.find((u) => u.email === 'owner@acme.test');
+    ownerRow.locked_until = null; ownerRow.failed_login_count = 0;
+    const activeLogin = await service.login({ email: 'owner@acme.test', password: 'str0ng-passphrase!', req: fakeReq() });
+    db.tenants[0].subscription_status = 'suspended';
+    db.tenants[0].is_active = false;
+    check('suspended tenant: existing session stops resolving',
+      (await service.userBySessionToken(activeLogin.sessionToken)) === null);
+    check('suspended tenant: login blocked (403)', await throwsStatus(
+      service.login({ email: 'owner@acme.test', password: 'str0ng-passphrase!', req: fakeReq() }), 403));
+    db.tenants[0].subscription_status = 'active';
+    db.tenants[0].is_active = true;
+    const reactivated = await service.login({ email: 'owner@acme.test', password: 'str0ng-passphrase!', req: fakeReq() });
+    check('reactivated tenant: login works again', Boolean(reactivated.sessionToken));
   }
 
   // --- MFA + password reset -----------------------------------------------------------
