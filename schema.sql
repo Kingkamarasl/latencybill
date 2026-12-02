@@ -451,6 +451,26 @@ CREATE TABLE IF NOT EXISTS bandwidth_snapshots (
 );
 
 -- ============================================================================
+-- FEATURE FLAGS (gradual rollout of expansion features)
+-- Global rows (tenant_id NULL) are defaults; per-tenant rows override.
+-- Keep in sync with scripts/migrations/001_feature_flags.sql
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS feature_flags (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID REFERENCES tenants(id),
+    flag VARCHAR(64) NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_feature_flags_tenant
+    ON feature_flags (tenant_id, flag) WHERE tenant_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_feature_flags_global
+    ON feature_flags (flag) WHERE tenant_id IS NULL;
+
+-- ============================================================================
 -- Upgrade path for EXISTING installations (no-ops on a fresh database)
 -- ============================================================================
 
@@ -566,6 +586,15 @@ CREATE INDEX IF NOT EXISTS idx_bandwidth_snapshots_customer ON bandwidth_snapsho
 INSERT INTO tenants (name, subdomain, brand_name, contact_email, plan_tier, max_routers, max_customers, subscription_status, default_radius_secret)
 VALUES ('Default ISP', 'default', 'Default ISP', 'admin@default.local', 'starter', 5, 1000, 'active', 'testing123')
 ON CONFLICT (subdomain) DO NOTHING;
+
+-- Seed feature flags (global defaults, all disabled — enable per tenant via API)
+INSERT INTO feature_flags (flag, enabled) VALUES
+    ('router_adoption', false),
+    ('nas_detail', false),
+    ('clients_page', false),
+    ('remote_access', false),
+    ('activity_tracking', false)
+ON CONFLICT DO NOTHING;
 
 -- Insert default email templates
 INSERT INTO email_templates (name, subject, html_body, text_body, is_default)

@@ -40,6 +40,7 @@ const { generateInvoiceBuffer } = require('./lib/pdf-invoice');
 const { TenantContext } = require('./lib/tenant-middleware');
 const WalletService = require('./lib/wallet-service');
 const SupportService = require('./lib/support-service');
+const FeatureFlags = require('./lib/feature-flags');
 
 // Load MikroTik vendor dictionary for Mikrotik-Rate-Limit (Vendor-Specific)
 radius.add_dictionary(path.join(__dirname, 'dictionary.mikrotik'));
@@ -138,6 +139,7 @@ console.log('📧 Notification service: initialized');
 const tenantContext = new TenantContext(pool, JWT_SECRET);
 const walletService = new WalletService(pool);
 const supportService = new SupportService(pool);
+const featureFlags = new FeatureFlags(pool);
 
 console.log('🏢 Multi-tenancy: initialized');
 
@@ -1496,6 +1498,37 @@ app.patch('/api/tenants/:id', authenticateToken, requireRole('admin'), async (re
 });
 
 // ===========================================================================
+// FEATURE FLAGS (gradual rollout — tenant override > global default)
+// ===========================================================================
+app.get('/api/feature-flags', authenticateToken, async (req, res) => {
+  try {
+    const flags = await featureFlags.listForTenant(req.tenant.id);
+    res.json(flags);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch feature flags' });
+  }
+});
+
+app.patch('/api/feature-flags/:flag', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const { flag } = req.params;
+    const { enabled } = req.body;
+    if (typeof enabled !== 'boolean') {
+      return res.status(400).json({ error: 'enabled (boolean) is required' });
+    }
+    if (!/^[a-z0-9_]+$/.test(flag)) {
+      return res.status(400).json({ error: 'Invalid flag name' });
+    }
+    await featureFlags.setForTenant(flag, req.tenant.id, enabled);
+    res.json({ flag, enabled, tenantId: req.tenant.id });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to update feature flag' });
+  }
+});
+
+// ===========================================================================
 // PREPAID WALLET (Phase 3)
 // ===========================================================================
 app.get('/api/wallet/balance', authenticateToken, async (req, res) => {
@@ -2570,4 +2603,4 @@ async function shutdown() {
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
-module.exports = { app, pool };
+module.exports = { app, pool, featureFlags };

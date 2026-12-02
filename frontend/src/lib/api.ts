@@ -90,6 +90,11 @@ export const generateWireguard = (id: string) =>
 export const getWireguardPeerConfig = (id: string) =>
   api.get<{ peerConfig: string }>(`/api/devices/${id}/wireguard/peer-config`);
 
+// Feature flags (gradual rollout; tenant override > global default)
+export const getFeatureFlags = () => api.get<Record<string, boolean>>('/api/feature-flags');
+export const updateFeatureFlag = (flag: string, enabled: boolean) =>
+  api.patch<{ flag: string; enabled: boolean }>(`/api/feature-flags/${flag}`, { enabled });
+
 // Sessions
 export const listSessions = (params?: { active?: string }) =>
   api.get<Session[]>('/api/sessions', { params });
