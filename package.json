@@ -12,7 +12,9 @@
     "expiry": "node scripts/expiry-cron.js",
     "notify-test": "node scripts/notify-test.js",
     "wg-init": "node scripts/wg-server-init.js",
-    "test": "node tests/radius.smoke.js && node tests/unit.smoke.js && node tests/coa.smoke.js && node tests/onboarding.smoke.js"
+    "keygen": "node -p \"require('crypto').randomBytes(32).toString('hex')\"",
+    "encrypt-creds": "node scripts/encrypt-credentials.js",
+    "test": "node tests/radius.smoke.js && node tests/unit.smoke.js && node tests/coa.smoke.js && node tests/onboarding.smoke.js && node tests/crypto.smoke.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

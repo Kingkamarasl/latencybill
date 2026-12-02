@@ -18,6 +18,7 @@ require('dotenv').config();
 const { Pool } = require('pg');
 const { execFile } = require('child_process');
 const MikroTikAPI = require('../lib/mikrotik-api');
+const { decryptSecret } = require('../lib/crypto-service');
 
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -58,7 +59,7 @@ async function fetchHealth(device, host) {
     host,
     port: device.api_port || 8728,
     user: device.api_username,
-    password: device.api_password,
+    password: decryptSecret(device.api_password),
     timeout: 5000
   });
 

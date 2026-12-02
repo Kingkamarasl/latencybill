@@ -22,6 +22,7 @@
 require('dotenv').config();
 const { Pool } = require('pg');
 const { sendDisconnectRequest } = require('../lib/radius-client');
+const { decryptSecret } = require('../lib/crypto-service');
 const WalletService = require('../lib/wallet-service');
 const NotificationService = require('../lib/notification-service');
 
@@ -205,7 +206,7 @@ async function suspendExpired(now) {
         session_id: session.session_id,
         calling_station_id: session.calling_station_id || '',
         username: session.username,
-        radius_secret: session.radius_secret
+        radius_secret: decryptSecret(session.radius_secret)
       });
 
       await pool.query(`

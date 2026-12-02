@@ -32,6 +32,7 @@ const radius = require('radius');
 const { sendDisconnectRequest, sendCoARequest, initCoaSocket, closeCoaSocket } = require('./lib/radius-client');
 const { generateSetupScript } = require('./lib/setup-script-generator');
 const wireguardService = require('./lib/wireguard-service');
+const { encryptSecret, decryptSecret } = require('./lib/crypto-service');
 const { StripeGateway, MockGateway } = require('./lib/payment-gateway');
 const NotificationService = require('./lib/notification-service');
 const { auditMiddleware } = require('./lib/audit-logger');
@@ -412,7 +413,7 @@ app.post('/api/devices', authenticateToken, requireRole('admin'), async (req, re
       INSERT INTO mikrotik_devices (name, ip_address, secret, model, location, tenant_id)
       VALUES ($1, $2, $3, $4, $5, $6)
       RETURNING *
-    `, [name, ip_address, secret, model, location, req.tenant.id]);
+    `, [name, ip_address, encryptSecret(secret), model, location, req.tenant.id]);
     res.status(201).json(sanitizeDevice(result.rows[0]));
   } catch (err) {
     console.error(err);
@@ -438,7 +439,8 @@ app.patch('/api/devices/:id', authenticateToken, requireRole('admin'), async (re
     for (const [column, bodyKey] of Object.entries(allowed)) {
       if (req.body[bodyKey] !== undefined) {
         updates.push(`${column} = $${idx++}`);
-        values.push(req.body[bodyKey]);
+        const sensitive = column === 'secret' || column === 'api_password';
+        values.push(sensitive ? encryptSecret(req.body[bodyKey]) : req.body[bodyKey]);
       }
     }
     if (updates.length === 0) return res.status(400).json({ error: 'No fields to update' });
@@ -496,7 +498,7 @@ app.post('/api/devices/:id/wireguard/generate', authenticateToken, requireRole('
           wg_tunnel_ip = $3, wg_port = $4, updated_at = NOW()
       WHERE id = $5
       RETURNING *
-    `, [keypair.publicKey, keypair.privateKey, tunnelIp, wgPort, device.id]);
+    `, [keypair.publicKey, encryptSecret(keypair.privateKey), tunnelIp, wgPort, device.id]);
     const updatedDevice = updated.rows[0];
 
     res.json({
@@ -544,9 +546,11 @@ function buildDeviceSetupScript(device, wgCfg) {
   const tunnelReady = device.wg_enabled && device.wg_public_key && device.wg_tunnel_ip &&
     wgCfg.serverPublicKey && wgCfg.endpointHost;
   return generateSetupScript({
-    device,
+    // The script is the ONLY place plaintext secrets are rendered; they are
+    // decrypted here and never persisted or logged in this form.
+    device: { ...device, wg_private_key: decryptSecret(device.wg_private_key) },
     serverIp,
-    radiusSecret: device.secret,
+    radiusSecret: decryptSecret(device.secret),
     wg: tunnelReady ? wgCfg : null
   });
 }
@@ -1931,6 +1935,7 @@ app.post('/api/customers/:id/disconnect', authenticateToken, requireRole('admin'
     }
 
     const session = sessionResult.rows[0];
+    session.radius_secret = decryptSecret(session.radius_secret);
     const success = await sendDisconnectRequest(session);
 
     // Record CoA request
@@ -1968,6 +1973,7 @@ app.post('/api/customers/:id/coa', authenticateToken, requireRole('admin'), asyn
     }
 
     const session = sessionResult.rows[0];
+    session.radius_secret = decryptSecret(session.radius_secret);
     const success = await sendCoARequest(session, rate_limit);
 
     await pool.query(`
@@ -2195,7 +2201,11 @@ async function decodeWithDeviceSecret(msg, rinfo) {
     );
     if (deviceResult.rows.length > 0) {
       deviceId = deviceResult.rows[0].id;
-      if (deviceResult.rows[0].secret) candidates.push(deviceResult.rows[0].secret);
+      if (deviceResult.rows[0].secret) {
+        try {
+          candidates.push(decryptSecret(deviceResult.rows[0].secret));
+        } catch (_) {}
+      }
     }
   } catch (_) {}
   if (!candidates.includes(RADIUS_SECRET)) candidates.push(RADIUS_SECRET);
