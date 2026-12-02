@@ -1,0 +1,172 @@
+/**
+ * Wallet service offline smoke tests: cycle-aware auto-renew window,
+ * paid-day preservation (GREATEST anchor), tenant scoping, batch
+ * resilience. Uses a stub pg pool — no DB required.
+ */
+const path = require('path');
+const WalletService = require(path.join(__dirname, '..', 'lib', 'wallet-service'));
+
+let failures = 0;
+function check(name, cond) {
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}`);
+  if (!cond) failures++;
+}
+
+// --- Stub pool ---------------------------------------------------------------
+function makeStubPool({ balance = 100, customerRows = [] } = {}) {
+  const queries = [];
+  const client = {
+    async query(sql, params) {
+      queries.push({ sql, params });
+      if (/FOR UPDATE/.test(sql)) {
+        return { rows: [{ credit_balance: balance, plan_id: 'p1', status: 'active' }] };
+      }
+      if (/INSERT INTO wallet_transactions/.test(sql)) return { rows: [{ id: 'tx-1' }] };
+      return { rows: [] };
+    },
+    release() {}
+  };
+  return {
+    queries,
+    clientQueries: queries,
+    async query(sql, params) {
+      queries.push({ sql, params });
+      if (/FROM customers c/.test(sql)) return { rows: customerRows };
+      return { rows: [] };
+    },
+    async connect() { return client; }
+  };
+}
+
+function findQuery(queries, pattern) {
+  return queries.find((q) => pattern.test(q.sql)) || null;
+}
+
+(async () => {
+  // --- cycleToInterval -------------------------------------------------------
+  check('cycleToInterval daily', WalletService.cycleToInterval('daily') === '1 day');
+  check('cycleToInterval weekly', WalletService.cycleToInterval('weekly') === '1 week');
+  check('cycleToInterval monthly', WalletService.cycleToInterval('monthly') === '1 month');
+  check('cycleToInterval yearly', WalletService.cycleToInterval('yearly') === '1 year');
+  check('cycleToInterval unknown falls back to monthly', WalletService.cycleToInterval('fortnightly') === '1 month');
+  check('cycleToInterval null falls back to monthly', WalletService.cycleToInterval(null) === '1 month');
+  check('cycleToInterval is case-insensitive', WalletService.cycleToInterval('DAILY') === '1 day');
+
+  // --- renewPlan: sufficient balance ------------------------------------------
+  {
+    const pool = makeStubPool({ balance: 100 });
+    const svc = new WalletService(pool);
+    const res = await svc.renewPlan({
+      customerId: 'cust-1', planPrice: 10, tenantId: 'ten-1',
+      invoiceId: 'inv-1', billingCycle: 'daily'
+    });
+    check('renewPlan succeeds with sufficient balance', res.success === true);
+    check('renewPlan debits the price', res.balanceAfter === 90);
+    check('renewPlan returns transaction id', res.transactionId === 'tx-1');
+
+    const expiry = findQuery(pool.clientQueries, /SET expiry_date =/);
+    check('expiry update issued', Boolean(expiry));
+    check('expiry anchored at GREATEST(expiry, NOW()) - paid days preserved',
+      expiry && /GREATEST\(COALESCE\(expiry_date, NOW\(\)\), NOW\(\)\)/.test(expiry.sql));
+    check('expiry extended by cycle interval parameter',
+      expiry && /\+ interval \$1/.test(expiry.sql) && expiry.params[0] === '1 day');
+    check('expiry update targets the customer', expiry && expiry.params[1] === 'cust-1');
+
+    const tx = findQuery(pool.clientQueries, /INSERT INTO wallet_transactions/);
+    check('wallet transaction records negative amount', tx && tx.params[2] === -10);
+    check('wallet transaction references the invoice', tx && tx.params[4] === 'inv-1');
+  }
+
+  // --- renewPlan: cycle defaults to monthly ------------------------------------
+  {
+    const pool = makeStubPool({ balance: 50 });
+    const svc = new WalletService(pool);
+    await svc.renewPlan({ customerId: 'cust-2', planPrice: 5, tenantId: 'ten-1' });
+    const expiry = findQuery(pool.clientQueries, /SET expiry_date =/);
+    check('missing billingCycle defaults to 1 month', expiry && expiry.params[0] === '1 month');
+  }
+
+  // --- renewPlan: insufficient balance ------------------------------------------
+  {
+    const pool = makeStubPool({ balance: 5 });
+    const svc = new WalletService(pool);
+    const res = await svc.renewPlan({
+      customerId: 'cust-3', planPrice: 10, tenantId: 'ten-1', billingCycle: 'daily'
+    });
+    check('insufficient balance -> success false', res.success === false);
+    check('insufficient balance -> reason given', res.reason === 'Insufficient balance');
+    check('insufficient balance -> balance untouched', res.balanceAfter === 5);
+    check('insufficient balance -> no expiry extension',
+      !findQuery(pool.clientQueries, /SET expiry_date =/));
+    check('insufficient balance -> customer marked expired',
+      Boolean(findQuery(pool.clientQueries, /status = 'expired'/)));
+  }
+
+  // --- renewPlan: invalid price ---------------------------------------------------
+  {
+    const pool = makeStubPool();
+    const svc = new WalletService(pool);
+    let threw = false;
+    try {
+      await svc.renewPlan({ customerId: 'c', planPrice: 0, tenantId: 't' });
+    } catch (_) { threw = true; }
+    check('non-positive price throws', threw);
+  }
+
+  // --- autoRenewExpiring: window capped per cycle, tenant scoping ------------------
+  {
+    const rows = [
+      { id: 'c1', tenant_id: 'ten-1', credit_balance: 100, price: 2, currency: 'USD', billing_cycle: 'daily' },
+      { id: 'c2', tenant_id: 'ten-1', credit_balance: 100, price: 20, currency: 'USD', billing_cycle: 'monthly' }
+    ];
+    const pool = makeStubPool({ balance: 100, customerRows: rows });
+    const svc = new WalletService(pool);
+    const results = await svc.autoRenewExpiring();
+
+    const candidates = findQuery(pool.queries, /FROM customers c/);
+    check('candidate query issued', Boolean(candidates));
+    check('renewal window capped with LEAST(window, cycle)',
+      candidates && /LEAST\(interval '3 days',/.test(candidates.sql));
+    check('window CASE covers daily cycle', candidates && /WHEN 'daily' THEN interval '1 day'/.test(candidates.sql));
+    check('no tenant filter without tenantId', candidates && !/c\.tenant_id = \$1/.test(candidates.sql));
+    check('unscoped query has no params', candidates && candidates.params.length === 0);
+    check('both customers renewed', results.length === 2 && results.every((r) => r.success === true));
+
+    const expiryUpdates = pool.clientQueries.filter((q) => /SET expiry_date =/.test(q.sql));
+    check('daily customer renewed with 1 day interval',
+      expiryUpdates.some((q) => q.params[0] === '1 day' && q.params[1] === 'c1'));
+    check('monthly customer renewed with 1 month interval',
+      expiryUpdates.some((q) => q.params[0] === '1 month' && q.params[1] === 'c2'));
+  }
+
+  {
+    const pool = makeStubPool({ customerRows: [] });
+    const svc = new WalletService(pool);
+    await svc.autoRenewExpiring('ten-9');
+    const candidates = findQuery(pool.queries, /FROM customers c/);
+    check('tenant filter applied when scoped', candidates && /AND c\.tenant_id = \$1/.test(candidates.sql));
+    check('tenant id passed as param', candidates && candidates.params[0] === 'ten-9');
+  }
+
+  // --- autoRenewExpiring: one bad customer does not abort the batch ----------------
+  {
+    const rows = [
+      { id: 'bad', tenant_id: 'ten-1', credit_balance: 100, price: 0, currency: 'USD', billing_cycle: 'daily' },
+      { id: 'good', tenant_id: 'ten-1', credit_balance: 100, price: 5, currency: 'USD', billing_cycle: 'weekly' }
+    ];
+    const pool = makeStubPool({ balance: 100, customerRows: rows });
+    const svc = new WalletService(pool);
+    const results = await svc.autoRenewExpiring();
+    check('bad customer reported as failure', results[0].customerId === 'bad' && results[0].success === false);
+    check('good customer still renewed after failure', results[1].customerId === 'good' && results[1].success === true);
+  }
+
+  if (failures > 0) {
+    console.log(`\n${failures} WALLET CHECK(S) FAILED`);
+    process.exit(1);
+  }
+  console.log('\nALL WALLET CHECKS PASSED');
+})().catch((err) => {
+  console.error('wallet smoke test crashed:', err);
+  process.exit(1);
+});

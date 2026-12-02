@@ -1963,7 +1963,7 @@ app.get('/api/wallet/transactions', authenticateToken, async (req, res) => {
 
 app.post('/api/wallet/auto-renew', authenticateToken, requireRole('admin'), async (req, res) => {
   try {
-    const results = await walletService.autoRenewExpiring();
+    const results = await walletService.autoRenewExpiring(req.tenant.id);
     res.json({ success: true, results });
   } catch (err) {
     console.error(err);
