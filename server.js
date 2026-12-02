@@ -35,7 +35,9 @@ const wireguardService = require('./lib/wireguard-service');
 const { encryptSecret, decryptSecret } = require('./lib/crypto-service');
 const { StripeGateway, MockGateway } = require('./lib/payment-gateway');
 const NotificationService = require('./lib/notification-service');
-const { auditMiddleware } = require('./lib/audit-logger');
+const { auditMiddleware, AuditLogger } = require('./lib/audit-logger');
+const { AuthServiceV2, cfg: authV2Cfg, clientIp: authClientIp } = require('./lib/auth-v2');
+const { createAuthV2Router } = require('./routes/auth-v2');
 const { generateInvoiceBuffer } = require('./lib/pdf-invoice');
 const { TenantContext } = require('./lib/tenant-middleware');
 const WalletService = require('./lib/wallet-service');
@@ -115,7 +117,16 @@ const pool = new Pool({
 // ---------------------------------------------------------------------------
 const app = express();
 app.use(helmet());
-app.use(cors());
+// Cookie-session auth (auth v2) needs credentials; origins are reflected when
+// ALLOWED_ORIGINS is unset (previous permissive behavior) and restricted when set.
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin || ALLOWED_ORIGINS.length === 0 || ALLOWED_ORIGINS.includes(origin)) return cb(null, true);
+    return cb(new Error('Origin not allowed by CORS'));
+  },
+  credentials: true
+}));
 app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
 // Keep the raw body for webhook signature verification (Stripe)
 app.use(express.json({
@@ -195,6 +206,29 @@ function requireStaff(req, res, next) {
   }
   next();
 }
+
+// ---------------------------------------------------------------------------
+// Auth V2 — platform shell (signup/login/cookie sessions), gated by the
+// 'tenant_signup' feature flag. Mounted as a self-contained router; the
+// legacy Bearer flow below is untouched.
+// ---------------------------------------------------------------------------
+const authV2Config = authV2Cfg();
+const auditLogger = new AuditLogger(pool);
+const authService = new AuthServiceV2({
+  pool,
+  notifier: notificationService,
+  config: authV2Config,
+  audit: async (actorType, actorId, action, entityType, entityId, tenantId, req) => {
+    await auditLogger.log({
+      actorType, actorId, actorUsername: null, action, entityType, entityId, tenantId,
+      ipAddress: req ? authClientIp(req) : null,
+      userAgent: req && req.get ? req.get('User-Agent') : null
+    });
+  }
+});
+app.use('/api/auth/v2', createAuthV2Router({ authService, featureFlags, config: authV2Config }));
+console.log('🔑 Auth V2 (signup/cookie sessions): mounted (flag: tenant_signup)');
+
 // ===========================================================================
 app.post('/api/auth/login', async (req, res) => {
   try {

@@ -14,7 +14,7 @@
     "wg-init": "node scripts/wg-server-init.js",
     "keygen": "node -p \"require('crypto').randomBytes(32).toString('hex')\"",
     "encrypt-creds": "node scripts/encrypt-credentials.js",
-    "test": "node tests/radius.smoke.js && node tests/unit.smoke.js && node tests/coa.smoke.js && node tests/onboarding.smoke.js && node tests/crypto.smoke.js && node tests/mikrotik-api.smoke.js && node tests/feature-flags.smoke.js && node tests/adoption.smoke.js && node tests/nas-detail.smoke.js"
+    "test": "node tests/radius.smoke.js && node tests/unit.smoke.js && node tests/coa.smoke.js && node tests/onboarding.smoke.js && node tests/crypto.smoke.js && node tests/mikrotik-api.smoke.js && node tests/feature-flags.smoke.js && node tests/adoption.smoke.js && node tests/nas-detail.smoke.js && node tests/auth-v2.smoke.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

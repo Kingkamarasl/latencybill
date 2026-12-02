@@ -1,10 +1,12 @@
 import { useState, useEffect } from 'react';
 import { Outlet, useNavigate, useLocation } from 'react-router-dom';
-import { LogOut, Menu, X, Shield, Users, CreditCard, FileText, Activity, Phone, HelpCircle, LayoutDashboard, Wifi, AlertCircle, TrendingUp, BarChart3, Settings, Router } from 'lucide-react';
-import { api, clearAuth, getAuth, getFeatureFlags } from '@/lib/api';
+import { LogOut, Menu, X, Users, CreditCard, FileText, Activity, Phone, HelpCircle, LayoutDashboard, Wifi, AlertCircle, BarChart3, Settings, Router, Rocket, ShieldCheck } from 'lucide-react';
+import { clearAuth, getAuth, getFeatureFlags } from '@/lib/api';
+import { v2Logout } from '@/lib/api-v2';
 
 const navItems = [
   { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard },
+  { name: 'Onboarding', href: '/onboarding', icon: Rocket },
   { name: 'Customers', href: '/customers', icon: Users },
   { name: 'Plans', href: '/plans', icon: CreditCard },
   { name: 'Devices', href: '/devices', icon: Wifi },
@@ -16,6 +18,8 @@ const navItems = [
   { name: 'Support', href: '/support', icon: HelpCircle },
   { name: 'Alerts', href: '/alerts', icon: AlertCircle },
   { name: 'Reports', href: '/reports', icon: BarChart3 },
+  { name: 'Team', href: '/account/team', icon: Users },
+  { name: 'Account', href: '/account/security', icon: ShieldCheck },
   { name: 'Settings', href: '/settings', icon: Settings },
 ];
 
@@ -38,7 +42,8 @@ export default function Layout() {
 
   const visibleNavItems = navItems.filter((item) => !item.flag || flags[item.flag]);
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    try { await v2Logout(); } catch { /* legacy-only session: no cookie to clear */ }
     clearAuth();
     navigate('/login');
   };
@@ -63,7 +68,7 @@ export default function Layout() {
         `}
       >
         <div className="flex h-16 items-center justify-between px-6 border-b border-gray-200">
-          <span className="text-lg font-bold text-blue-600 tracking-tight">MikroTik<br />Billing</span>
+          <span className="text-lg font-bold text-blue-600 tracking-tight">NetBill</span>
           <button
             onClick={() => setSidebarOpen(false)}
             className="lg:hidden p-1 text-gray-400 hover:text-gray-600"

@@ -226,6 +226,51 @@ All API routes require a JWT Bearer token except `POST /api/auth/login`.
 | POST | `/api/auth/login` | Admin login (returns JWT) |
 | GET | `/api/auth/me` | Get current admin |
 
+### Auth V2 — NetBill accounts (platform shell, flag: `tenant_signup`)
+
+Email-keyed tenant accounts with httpOnly cookie sessions (`nb_session`) and
+CSRF double-submit (`nb_csrf` cookie echoed in the `X-CSRF-Token` header).
+Completely separate from the legacy username/Bearer flow above; login also
+returns a dashboard-compatible Bearer JWT so the existing SPA works unchanged.
+Signup creates a tenant + owner user and starts a `TRIAL_DAYS` trial.
+Roles: `owner`, `technician`, `accountant`, `support` (mapped to the legacy
+route guards as admin/operator/accountant/support). Every mutating call needs
+the CSRF header; credential endpoints are rate-limited and accounts lock after
+`MAX_FAILED_LOGINS` failures for `LOCK_MINUTES`.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/api/auth/v2/signup` | Create tenant + owner (email verification required) |
+| POST | `/api/auth/v2/verify-email` | Activate account via emailed token |
+| POST | `/api/auth/v2/resend-verification` | Re-send verification email |
+| POST | `/api/auth/v2/login` | Cookie login (returns MFA challenge if enabled) |
+| POST | `/api/auth/v2/login/mfa` | Complete login with a TOTP code |
+| POST | `/api/auth/v2/logout` | Revoke session + clear cookies |
+| GET | `/api/auth/v2/me` | Current user + tenant + fresh dashboard JWT |
+| POST | `/api/auth/v2/forgot-password` | Email a reset link (no account enumeration) |
+| POST | `/api/auth/v2/reset-password` | Set a new password (revokes all sessions) |
+| POST | `/api/auth/v2/phone/send-code` | SMS verification code (Twilio or console mock) |
+| POST | `/api/auth/v2/phone/verify-code` | Verify SMS code (5 attempts max) |
+| POST | `/api/auth/v2/mfa/setup` | Generate TOTP secret + otpauth URI |
+| POST | `/api/auth/v2/mfa/enable` | Enable MFA after verifying a code |
+| POST | `/api/auth/v2/mfa/disable` | Disable MFA (requires password) |
+| GET | `/api/auth/v2/sessions` | List active sessions/devices |
+| DELETE | `/api/auth/v2/sessions/:id` | Revoke one session |
+| POST | `/api/auth/v2/sessions/revoke-others` | Sign out all other devices |
+| POST | `/api/auth/v2/invites` | Invite a team member (owner only) |
+| GET | `/api/auth/v2/invites` | List invites (owner only) |
+| POST | `/api/auth/v2/invites/:id/revoke` | Revoke a pending invite (owner only) |
+| GET | `/api/auth/v2/invites/info?token=` | Invite preview (tenant + role) |
+| POST | `/api/auth/v2/invites/accept` | Accept invite → account + auto-login |
+
+Frontend pages: `/signup`, `/verify-email`, `/forgot-password`,
+`/reset-password`, `/accept-invite`, `/onboarding` (wizard), `/account/security`
+(sessions + MFA + phone), `/account/team` (invites). The login page has both
+"NetBill account" (email) and "Staff (legacy)" (username) modes.
+
+Enable the surface with the global feature flag:
+`PATCH /api/feature-flags/tenant_signup` `{ "enabled": true }`.
+
 ### Customers
 
 | Method | Endpoint | Description |
