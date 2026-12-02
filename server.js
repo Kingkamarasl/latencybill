@@ -229,6 +229,34 @@ const authService = new AuthServiceV2({
 app.use('/api/auth/v2', createAuthV2Router({ authService, featureFlags, config: authV2Config }));
 console.log('🔑 Auth V2 (signup/cookie sessions): mounted (flag: tenant_signup)');
 
+// ---------------------------------------------------------------------------
+// Platform Admin — staff realm + granular RBAC (platform-admin stage 1),
+// gated by the 'platform_admin' feature flag. Separate cookie realm
+// (nb_admin_session) and short-lived sessions; tenant tokens are rejected
+// here and admin cookies are meaningless on tenant routes.
+// ---------------------------------------------------------------------------
+const { PlatformAuthService, platformCfg } = require('./lib/platform-auth');
+const { RbacService } = require('./lib/rbac');
+const { createPlatformAdminRouter } = require('./routes/platform/auth');
+
+const platformConfig = platformCfg();
+const platformAuthService = new PlatformAuthService({
+  pool,
+  config: platformConfig,
+  audit: async (actorType, actorId, action, entityType, entityId, tenantId, req) => {
+    await auditLogger.log({
+      actorType, actorId, actorUsername: null, action, entityType, entityId, tenantId,
+      ipAddress: req ? authClientIp(req) : null,
+      userAgent: req && req.get ? req.get('User-Agent') : null
+    });
+  }
+});
+const rbacService = new RbacService(pool);
+app.use('/api/platform', createPlatformAdminRouter({
+  authService: platformAuthService, rbac: rbacService, featureFlags, config: platformConfig
+}));
+console.log('🛡️ Platform Admin (staff realm + RBAC): mounted (flag: platform_admin)');
+
 // ===========================================================================
 app.post('/api/auth/login', async (req, res) => {
   try {
