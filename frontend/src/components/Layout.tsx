@@ -1,13 +1,14 @@
 import { useState, useEffect } from 'react';
 import { Outlet, useNavigate, useLocation } from 'react-router-dom';
-import { LogOut, Menu, X, Shield, Users, CreditCard, FileText, Activity, Phone, HelpCircle, LayoutDashboard, Wifi, AlertCircle, TrendingUp, BarChart3, Settings } from 'lucide-react';
-import { api, clearAuth, getAuth } from '@/lib/api';
+import { LogOut, Menu, X, Shield, Users, CreditCard, FileText, Activity, Phone, HelpCircle, LayoutDashboard, Wifi, AlertCircle, TrendingUp, BarChart3, Settings, Router } from 'lucide-react';
+import { api, clearAuth, getAuth, getFeatureFlags } from '@/lib/api';
 
 const navItems = [
   { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard },
   { name: 'Customers', href: '/customers', icon: Users },
   { name: 'Plans', href: '/plans', icon: CreditCard },
   { name: 'Devices', href: '/devices', icon: Wifi },
+  { name: 'Adoption', href: '/adoption', icon: Router, flag: 'router_adoption' },
   { name: 'Sessions', href: '/sessions', icon: Activity },
   { name: 'Invoices', href: '/invoices', icon: FileText },
   { name: 'Payments', href: '/payments', icon: CreditCard },
@@ -20,6 +21,7 @@ const navItems = [
 
 export default function Layout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [flags, setFlags] = useState<Record<string, boolean>>({});
   const navigate = useNavigate();
   const location = useLocation();
   const auth = getAuth();
@@ -27,8 +29,14 @@ export default function Layout() {
   useEffect(() => {
     if (!auth) {
       navigate('/login');
+      return;
     }
+    getFeatureFlags()
+      .then((res) => setFlags(res.data || {}))
+      .catch(() => setFlags({}));
   }, [auth, navigate]);
+
+  const visibleNavItems = navItems.filter((item) => !item.flag || flags[item.flag]);
 
   const handleLogout = () => {
     clearAuth();
@@ -64,7 +72,7 @@ export default function Layout() {
           </button>
         </div>
         <nav className="mt-6 px-3 space-y-1">
-          {navItems.map((item) => {
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const isActive = location.pathname === item.href;
             return (

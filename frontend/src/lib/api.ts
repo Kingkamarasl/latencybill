@@ -4,6 +4,7 @@ import {
   type Invoice, type Payment, type Voucher, type Reseller, type Stats,
   type SupportTicket, type NetworkAlert, type BandwidthSnapshot,
   type DeviceHealth, type WireguardOnboarding,
+  type RouterEnrollment, type AdoptionChecklist, type CreateEnrollmentResponse,
 } from './types';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:3000';
@@ -94,6 +95,21 @@ export const getWireguardPeerConfig = (id: string) =>
 export const getFeatureFlags = () => api.get<Record<string, boolean>>('/api/feature-flags');
 export const updateFeatureFlag = (flag: string, enabled: boolean) =>
   api.patch<{ flag: string; enabled: boolean }>(`/api/feature-flags/${flag}`, { enabled });
+
+// Router adoption (Feature 1)
+export const createEnrollment = (data: {
+  name: string; location?: string; serviceType: 'hotspot' | 'pppoe' | 'both';
+  wanInterface?: string; lanInterfaces?: string[]; routerosVersion?: string; ttlMinutes?: number;
+}) => api.post<CreateEnrollmentResponse>('/api/adoption/enrollments', data);
+export const listEnrollments = () => api.get<RouterEnrollment[]>('/api/adoption/enrollments');
+export const getEnrollment = (id: string) =>
+  api.get<{ enrollment: RouterEnrollment; checklist: AdoptionChecklist }>(`/api/adoption/enrollments/${id}`);
+export const regenerateEnrollmentToken = (id: string) =>
+  api.post<CreateEnrollmentResponse>(`/api/adoption/enrollments/${id}/regenerate`, {});
+export const revokeEnrollment = (id: string) =>
+  api.post<{ enrollment: RouterEnrollment }>(`/api/adoption/enrollments/${id}/revoke`, {});
+export const getRepairScript = (id: string) => api.get<{ script: string; mode: string }>(`/api/devices/${id}/repair-script`);
+export const getUnadoptScript = (id: string) => api.get<{ script: string }>(`/api/devices/${id}/unadopt-script`);
 
 // Sessions
 export const listSessions = (params?: { active?: string }) =>

@@ -98,6 +98,46 @@ export interface WireguardOnboarding {
   setupScript: string;
 }
 
+export interface RouterEnrollment {
+  id: string;
+  tenant_id: string;
+  device_id?: string | null;
+  name: string;
+  location?: string | null;
+  service_type: 'hotspot' | 'pppoe' | 'both';
+  wan_interface?: string | null;
+  lan_interfaces?: string[];
+  routeros_version: string;
+  status: 'pending' | 'contacted' | 'completed' | 'expired' | 'revoked';
+  attempts: number;
+  expires_at: string;
+  used_at?: string | null;
+  completed_at?: string | null;
+  created_at: string;
+  // joined fields (list/detail)
+  device_name?: string | null;
+  adoption_state?: string | null;
+  device_last_seen?: string | null;
+  device_status?: string | null;
+  wg_tunnel_ip?: string | null;
+}
+
+export interface AdoptionChecklist {
+  scriptGenerated: boolean;
+  routerContacted: boolean;
+  tunnelUp: boolean;
+  radiusVerified: boolean;
+  ready: boolean;
+}
+
+export interface CreateEnrollmentResponse {
+  enrollment: RouterEnrollment;
+  token: string;
+  ttlMinutes: number;
+  bootstrapScript: string;
+  warnings: string[];
+}
+
 export interface Session {
   id: string;
   session_id: string;

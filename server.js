@@ -41,6 +41,8 @@ const { TenantContext } = require('./lib/tenant-middleware');
 const WalletService = require('./lib/wallet-service');
 const SupportService = require('./lib/support-service');
 const FeatureFlags = require('./lib/feature-flags');
+const { EnrollmentService, generateRouterSecret, generateApiPassword, createRateLimiter } = require('./lib/enrollment-service');
+const { generateBootstrap, generateAdoptScript, generateUnadoptScript } = require('./lib/adopt-script-generator');
 
 // Load MikroTik vendor dictionary for Mikrotik-Rate-Limit (Vendor-Specific)
 radius.add_dictionary(path.join(__dirname, 'dictionary.mikrotik'));
@@ -140,6 +142,9 @@ const tenantContext = new TenantContext(pool, JWT_SECRET);
 const walletService = new WalletService(pool);
 const supportService = new SupportService(pool);
 const featureFlags = new FeatureFlags(pool);
+const enrollmentService = new EnrollmentService(pool);
+
+const BASE_URL = (process.env.BASE_URL || 'http://localhost:3000').replace(/\/+$/, '');
 
 console.log('🏢 Multi-tenancy: initialized');
 
@@ -556,6 +561,323 @@ function buildDeviceSetupScript(device, wgCfg) {
     wg: tunnelReady ? wgCfg : null
   });
 }
+
+// ===========================================================================
+// ROUTER ADOPTION (Feature 1 — behind the 'router_adoption' feature flag)
+// ===========================================================================
+
+// In-memory rate limit for the PUBLIC enrollment endpoints (token brute-force
+// and abuse brake; the token itself is single-use + attempt-limited too).
+const enrollRateLimit = createRateLimiter({
+  windowMs: 60000,
+  max: 15,
+  message: 'Too many enrollment attempts — try again later'
+});
+
+function bootstrapFor(enrollment, token) {
+  return generateBootstrap({
+    token,
+    serverBaseUrl: BASE_URL,
+    wgPort: 13231,
+    rollbackMinutes: 15
+  });
+}
+
+// --- Admin-side enrollment management --------------------------------------
+
+app.post('/api/adoption/enrollments', authenticateToken, requireRole('admin'), featureFlags.require('router_adoption'), async (req, res) => {
+  try {
+    const { name, location, serviceType, wanInterface, lanInterfaces, routerosVersion, ttlMinutes } = req.body;
+    const { enrollment, token, ttlMinutes: ttl } = await enrollmentService.create({
+      tenantId: req.tenant.id,
+      createdBy: req.user.id,
+      name, location, serviceType, wanInterface, lanInterfaces,
+      routerosVersion: routerosVersion || 'v7',
+      ttlMinutes
+    });
+
+    const warnings = [];
+    if (!BASE_URL.startsWith('https://')) {
+      warnings.push('BASE_URL is not HTTPS — the enrollment token would travel in cleartext over the router WAN path. Configure a public HTTPS URL before real use.');
+    }
+    const wgCfg = wireguardService.getConfig();
+    if (!wgCfg.serverPublicKey || !wgCfg.endpointHost) {
+      warnings.push('Server WireGuard is not configured (WG_SERVER_PUBLIC_KEY / WG_ENDPOINT_HOST) — stage 2 script generation will fail until it is.');
+    }
+
+    res.status(201).json({
+      enrollment,
+      token, // shown once — only the hash is stored
+      ttlMinutes: ttl,
+      bootstrapScript: bootstrapFor(enrollment, token),
+      warnings
+    });
+  } catch (err) {
+    if (err.code === 'bad_request') return res.status(400).json({ error: err.message });
+    console.error(err);
+    res.status(500).json({ error: 'Failed to create enrollment' });
+  }
+});
+
+app.get('/api/adoption/enrollments', authenticateToken, requireRole('admin'), featureFlags.require('router_adoption'), async (req, res) => {
+  try {
+    await enrollmentService.expireStale();
+    const rows = await enrollmentService.list(req.tenant.id);
+    res.json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to list enrollments' });
+  }
+});
+
+app.get('/api/adoption/enrollments/:id', authenticateToken, requireRole('admin'), featureFlags.require('router_adoption'), async (req, res) => {
+  try {
+    const row = await enrollmentService.get(req.params.id, req.tenant.id);
+    if (!row) return res.status(404).json({ error: 'Enrollment not found' });
+
+    const RADIUS_FRESH_MS = 10 * 60 * 1000;
+    const radiusFresh = Boolean(row.device_last_seen &&
+      (Date.now() - new Date(row.device_last_seen).getTime()) < RADIUS_FRESH_MS);
+
+    res.json({
+      enrollment: row,
+      checklist: {
+        scriptGenerated: true,
+        routerContacted: ['contacted', 'completed'].includes(row.status),
+        tunnelUp: radiusFresh || row.status === 'completed',
+        radiusVerified: radiusFresh,
+        ready: row.status === 'completed'
+      }
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch enrollment' });
+  }
+});
+
+app.post('/api/adoption/enrollments/:id/regenerate', authenticateToken, requireRole('admin'), featureFlags.require('router_adoption'), async (req, res) => {
+  try {
+    const result = await enrollmentService.regenerateToken(req.params.id, req.tenant.id, req.body.ttlMinutes);
+    if (!result) return res.status(409).json({ error: 'Enrollment cannot be regenerated (completed or revoked)' });
+    res.json({
+      enrollment: result.enrollment,
+      token: result.token,
+      ttlMinutes: result.ttlMinutes,
+      bootstrapScript: bootstrapFor(result.enrollment, result.token)
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to regenerate token' });
+  }
+});
+
+app.post('/api/adoption/enrollments/:id/revoke', authenticateToken, requireRole('admin'), featureFlags.require('router_adoption'), async (req, res) => {
+  try {
+    const row = await enrollmentService.revoke(req.params.id, req.tenant.id);
+    if (!row) return res.status(409).json({ error: 'Enrollment cannot be revoked (not pending/contacted)' });
+    res.json({ enrollment: row });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to revoke enrollment' });
+  }
+});
+
+// --- Public router-facing endpoints (token-authenticated, rate-limited) -----
+
+app.post('/api/enroll', enrollRateLimit, async (req, res) => {
+  try {
+    const { token, pubkey, identity, board, version } = req.body || {};
+    if (!token || !pubkey) {
+      return res.status(400).json({ error: 'token and pubkey are required' });
+    }
+
+    let enrollment;
+    try {
+      enrollment = await enrollmentService.consumeToken(token);
+    } catch (err) {
+      const status = err.code === 'not_found' ? 404 : 409;
+      return res.status(status).json({ error: err.message });
+    }
+
+    if (!(await featureFlags.isEnabled('router_adoption', enrollment.tenant_id))) {
+      return res.status(403).json({ error: 'Router adoption is not enabled for this tenant' });
+    }
+    if (version && !String(version).startsWith('7')) {
+      return res.status(400).json({ error: 'RouterOS v6 adoption is not supported yet (deferred). Version reported: ' + version });
+    }
+
+    let device;
+    if (enrollment.device_id) {
+      // Re-contact: refresh the stored public key / model / version
+      const updated = await pool.query(`
+        UPDATE mikrotik_devices
+        SET wg_public_key = $1, model = COALESCE($2, model), version = COALESCE($3, version), updated_at = NOW()
+        WHERE id = $4 AND tenant_id = $5
+        RETURNING *
+      `, [pubkey, board || null, version || null, enrollment.device_id, enrollment.tenant_id]);
+      device = updated.rows[0];
+    } else {
+      const tunnelIp = await wireguardService.allocateTunnelIp(pool);
+      const wgPort = 20000 + Math.floor(Math.random() * 20000);
+      const created = await pool.query(`
+        INSERT INTO mikrotik_devices
+          (name, ip_address, secret, model, location, tenant_id,
+           wg_enabled, wg_public_key, wg_tunnel_ip, wg_port,
+           service_type, wan_interface, lan_interfaces, routeros_version,
+           adoption_state, enrollment_id, status)
+        VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8, $9, $10, $11, $12, 'v7', 'pending', $13, 'unknown')
+        RETURNING *
+      `, [
+        enrollment.name, tunnelIp, encryptSecret(generateRouterSecret()), board || null,
+        enrollment.location, enrollment.tenant_id,
+        pubkey, tunnelIp, wgPort,
+        enrollment.service_type, enrollment.wan_interface,
+        JSON.stringify(enrollment.lan_interfaces || []), enrollment.id
+      ]);
+      device = created.rows[0];
+      await pool.query('UPDATE router_enrollments SET device_id = $1 WHERE id = $2', [device.id, enrollment.id]);
+    }
+
+    await enrollmentService.markContacted(enrollment.id, device.id);
+    console.log(`📥 [ADOPT] Router contacted enrollment ${enrollment.id} (${identity || 'identity?'} / ${board || '?'} / ${version || '?'})`);
+    res.json({ ok: true, message: 'Registered. Fetch /api/enroll/script?token=... for stage 2.' });
+  } catch (err) {
+    console.error('❌ /api/enroll failed:', err.message);
+    res.status(500).json({ error: 'Enrollment contact failed' });
+  }
+});
+
+app.get('/api/enroll/script', enrollRateLimit, async (req, res) => {
+  try {
+    let enrollment;
+    try {
+      enrollment = await enrollmentService.consumeToken(req.query.token);
+    } catch (err) {
+      const status = err.code === 'not_found' ? 404 : 409;
+      return res.status(status).type('text/plain').send(`# Enrollment failed: ${err.message}`);
+    }
+    if (!enrollment.device_id) {
+      return res.status(409).type('text/plain').send('# Router has not contacted /api/enroll yet — run stage 1 first.');
+    }
+
+    const deviceResult = await pool.query(
+      'SELECT * FROM mikrotik_devices WHERE id = $1 AND tenant_id = $2',
+      [enrollment.device_id, enrollment.tenant_id]
+    );
+    if (deviceResult.rows.length === 0) {
+      return res.status(404).type('text/plain').send('# Device not found for this enrollment.');
+    }
+    const device = deviceResult.rows[0];
+
+    // The billing-api password is rotated on every script generation and
+    // stored encrypted; the plaintext exists only inside this response.
+    const apiPassword = generateApiPassword();
+    await pool.query(`
+      UPDATE mikrotik_devices
+      SET api_enabled = true, api_username = 'billing-api', api_password = $1,
+          api_port = COALESCE(api_port, 8728), updated_at = NOW()
+      WHERE id = $2
+    `, [encryptSecret(apiPassword), device.id]);
+
+    const script = generateAdoptScript({
+      enrollment,
+      device,
+      serverBaseUrl: BASE_URL,
+      wg: wireguardService.getConfig(),
+      token: req.query.token,
+      radiusSecret: decryptSecret(device.secret),
+      apiPassword
+    });
+
+    res.type('text/plain').send(script);
+  } catch (err) {
+    if (err.code === 'wg_not_configured' || err.code === 'unsupported_version') {
+      return res.status(409).type('text/plain').send(`# Cannot generate adoption script: ${err.message}`);
+    }
+    console.error('❌ /api/enroll/script failed:', err.message);
+    res.status(500).type('text/plain').send('# Script generation failed on the server');
+  }
+});
+
+app.get('/api/enroll/complete', enrollRateLimit, async (req, res) => {
+  try {
+    let enrollment;
+    try {
+      enrollment = await enrollmentService.consumeToken(req.query.token);
+    } catch (err) {
+      return res.status(err.code === 'not_found' ? 404 : 409).json({ error: err.message });
+    }
+    const completed = await enrollmentService.markCompleted(enrollment.id);
+    if (completed && completed.device_id) {
+      await pool.query(
+        "UPDATE mikrotik_devices SET adoption_state = 'adopted', updated_at = NOW() WHERE id = $1",
+        [completed.device_id]
+      );
+    }
+    console.log(`✅ [ADOPT] Enrollment ${enrollment.id} completed`);
+    res.json({ ok: true, message: 'Adoption complete' });
+  } catch (err) {
+    console.error('❌ /api/enroll/complete failed:', err.message);
+    res.status(500).json({ error: 'Completion report failed' });
+  }
+});
+
+// --- Repair / un-adopt scripts for existing devices --------------------------
+
+app.get('/api/devices/:id/repair-script', authenticateToken, requireRole('admin'), featureFlags.require('router_adoption'), async (req, res) => {
+  try {
+    const deviceResult = await pool.query(
+      'SELECT * FROM mikrotik_devices WHERE id = $1 AND tenant_id = $2',
+      [req.params.id, req.tenant.id]
+    );
+    if (deviceResult.rows.length === 0) return res.status(404).json({ error: 'Device not found' });
+    const device = deviceResult.rows[0];
+    if (!device.wg_public_key || !device.wg_tunnel_ip) {
+      return res.status(409).json({ error: 'Device is not WireGuard-onboarded; use the legacy setup script or adopt it first' });
+    }
+
+    // Repair rotates the billing-api password (stored encrypted)
+    const apiPassword = generateApiPassword();
+    await pool.query(
+      `UPDATE mikrotik_devices SET api_enabled = true, api_username = 'billing-api', api_password = $1, updated_at = NOW() WHERE id = $2`,
+      [encryptSecret(apiPassword), device.id]
+    );
+
+    const script = generateAdoptScript({
+      enrollment: null,
+      device,
+      serverBaseUrl: BASE_URL,
+      wg: wireguardService.getConfig(),
+      token: '',
+      radiusSecret: decryptSecret(device.secret),
+      apiPassword,
+      mode: 'repair'
+    });
+    res.json({ script, mode: 'repair' });
+  } catch (err) {
+    if (err.code === 'wg_not_configured' || err.code === 'unsupported_version') {
+      return res.status(409).json({ error: err.message });
+    }
+    console.error(err);
+    res.status(500).json({ error: 'Failed to generate repair script' });
+  }
+});
+
+app.get('/api/devices/:id/unadopt-script', authenticateToken, requireRole('admin'), featureFlags.require('router_adoption'), async (req, res) => {
+  try {
+    const deviceResult = await pool.query(
+      'SELECT * FROM mikrotik_devices WHERE id = $1 AND tenant_id = $2',
+      [req.params.id, req.tenant.id]
+    );
+    if (deviceResult.rows.length === 0) return res.status(404).json({ error: 'Device not found' });
+    const script = generateUnadoptScript({ device: deviceResult.rows[0] });
+    res.json({ script });
+  } catch (err) {
+    if (err.code === 'unsupported_version') return res.status(409).json({ error: err.message });
+    console.error(err);
+    res.status(500).json({ error: 'Failed to generate un-adopt script' });
+  }
+});
 
 // ===========================================================================
 // SESSIONS
