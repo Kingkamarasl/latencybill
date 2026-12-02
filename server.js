@@ -1,0 +1,2563 @@
+/**
+ * MikroTik Billing Server
+ * ========================
+ * A complete RADIUS-based billing system for MikroTik routers.
+ *
+ * Features:
+ *  - RADIUS Authentication (UDP 1812) - MikroTik hotspot/PPPoE auth
+ *  - RADIUS Accounting (UDP 1813) - session tracking & usage
+ *  - Change of Authorization / Disconnect (UDP 3799) - kick or rate-limit users
+ *  - REST API for admin dashboard
+ *  - PostgreSQL database
+ *
+ * MikroTik RouterOS config (example):
+ *   /radius add service=hotspot address=<SERVER_IP> secret=testing123 authentication-port=1812 accounting-port=1813
+ *   /radius incoming set accept=yes
+ *   /ip hotspot profile set [default] use-radius=yes radius-accounting=yes
+ */
+
+require('dotenv').config();
+
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
+const { Pool } = require('pg');
+const { v4: uuidv4 } = require('uuid');
+const dgram = require('dgram');
+const path = require('path');
+const radius = require('radius');
+const { sendDisconnectRequest, sendCoARequest, initCoaSocket, closeCoaSocket } = require('./lib/radius-client');
+const { generateSetupScript } = require('./lib/setup-script-generator');
+const wireguardService = require('./lib/wireguard-service');
+const { StripeGateway, MockGateway } = require('./lib/payment-gateway');
+const NotificationService = require('./lib/notification-service');
+const { auditMiddleware } = require('./lib/audit-logger');
+const { generateInvoiceBuffer } = require('./lib/pdf-invoice');
+const { TenantContext } = require('./lib/tenant-middleware');
+const WalletService = require('./lib/wallet-service');
+const SupportService = require('./lib/support-service');
+
+// Load MikroTik vendor dictionary for Mikrotik-Rate-Limit (Vendor-Specific)
+radius.add_dictionary(path.join(__dirname, 'dictionary.mikrotik'));
+radius.load_dictionaries();
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+const PORT = parseInt(process.env.PORT, 10) || 3000;
+const DATABASE_URL = process.env.DATABASE_URL;
+const RADIUS_SECRET = process.env.RADIUS_SECRET || 'testing123';
+const RADIUS_AUTH_PORT = parseInt(process.env.RADIUS_AUTH_PORT, 10) || 1812;
+const RADIUS_ACCT_PORT = parseInt(process.env.RADIUS_ACCT_PORT, 10) || 1813;
+const COA_PORT = parseInt(process.env.COA_PORT, 10) || 3799;
+// How often routers should send Accounting Interim-Updates (seconds).
+// Keeps sessions fresh so stale-session detection can rely on updated_at.
+const ACCT_INTERIM_INTERVAL = parseInt(process.env.ACCT_INTERIM_INTERVAL, 10) || 60;
+const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-production';
+const ADMIN_USER = process.env.ADMIN_USER || 'admin';
+const ADMIN_PASS = process.env.ADMIN_PASS || 'admin123';
+
+if (!DATABASE_URL) {
+  console.error('❌ DATABASE_URL is required. See .env.example');
+  process.exit(1);
+}
+
+if (process.env.NODE_ENV === 'production') {
+  const insecure = [];
+  if (!process.env.JWT_SECRET || JWT_SECRET === 'change-me-in-production') insecure.push('JWT_SECRET');
+  if (!process.env.RADIUS_SECRET || RADIUS_SECRET === 'testing123') insecure.push('RADIUS_SECRET');
+  if (!process.env.ADMIN_PASS || ADMIN_PASS === 'admin123') insecure.push('ADMIN_PASS');
+  if (insecure.length > 0) {
+    console.error(`❌ Refusing to start in production with missing/default secrets: ${insecure.join(', ')}`);
+    process.exit(1);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Payment Gateway
+// ---------------------------------------------------------------------------
+let paymentGateway;
+const PAYMENT_PROVIDER = process.env.PAYMENT_PROVIDER || 'mock'; // mock | stripe
+const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
+const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET;
+const PAYMENT_CURRENCY = process.env.PAYMENT_CURRENCY || 'USD';
+
+if (PAYMENT_PROVIDER === 'stripe') {
+  if (!STRIPE_SECRET_KEY || !STRIPE_WEBHOOK_SECRET) {
+    console.error('❌ STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET required for Stripe provider');
+    process.exit(1);
+  }
+  paymentGateway = new StripeGateway({ secretKey: STRIPE_SECRET_KEY, webhookSecret: STRIPE_WEBHOOK_SECRET, currency: PAYMENT_CURRENCY });
+  console.log('💳 Payment gateway: Stripe');
+} else {
+  paymentGateway = new MockGateway({ currency: PAYMENT_CURRENCY });
+  console.log('💳 Payment gateway: Mock (dev mode)');
+}
+
+// ---------------------------------------------------------------------------
+// Database pool
+// ---------------------------------------------------------------------------
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+});
+
+// ---------------------------------------------------------------------------
+// Express app
+// ---------------------------------------------------------------------------
+const app = express();
+app.use(helmet());
+app.use(cors());
+app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
+// Keep the raw body for webhook signature verification (Stripe)
+app.use(express.json({
+  verify: (req, _res, buf) => { req.rawBody = buf; }
+}));
+
+// ---------------------------------------------------------------------------
+// Notification Service
+// ---------------------------------------------------------------------------
+const notificationService = new NotificationService({
+  pool,
+  fromEmail: process.env.FROM_EMAIL || 'noreply@isp.local',
+  fromName: process.env.FROM_NAME || 'ISP Billing',
+  twilioAccountSid: process.env.TWILIO_ACCOUNT_SID,
+  twilioAuthToken: process.env.TWILIO_AUTH_TOKEN,
+  twilioFromNumber: process.env.TWILIO_FROM_NUMBER,
+  baseUrl: process.env.BASE_URL || 'http://localhost:3000'
+});
+
+console.log('📧 Notification service: initialized');
+
+// ---------------------------------------------------------------------------
+// Multi-Tenancy (Phase 3)
+// ---------------------------------------------------------------------------
+const tenantContext = new TenantContext(pool, JWT_SECRET);
+const walletService = new WalletService(pool);
+const supportService = new SupportService(pool);
+
+console.log('🏢 Multi-tenancy: initialized');
+
+// ---------------------------------------------------------------------------
+// Tenant resolution middleware (runs first so audit logging sees req.tenant)
+// ---------------------------------------------------------------------------
+app.use('/api', async (req, res, next) => {
+  await tenantContext.middleware(req, res, next);
+});
+
+// ---------------------------------------------------------------------------
+// Audit middleware (auto-log mutations)
+// ---------------------------------------------------------------------------
+app.use('/api', auditMiddleware(pool));
+
+// ---------------------------------------------------------------------------
+// Auth middleware (JWT)
+// ---------------------------------------------------------------------------
+function authenticateToken(req, res, next) {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (!token) return res.sendStatus(401);
+
+  jwt.verify(token, JWT_SECRET, (err, user) => {
+    if (err) return res.sendStatus(403);
+    req.user = user;
+    next();
+  });
+}
+
+function requireRole(...roles) {
+  return (req, res, next) => {
+    if (!roles.includes(req.user.role)) {
+      return res.status(403).json({ error: 'Insufficient permissions' });
+    }
+    next();
+  };
+}
+
+// Roles allowed to see operational/business data. Customers use the
+// dedicated /api/customer/* and ownership-checked routes instead.
+const STAFF_ROLES = ['admin', 'operator', 'readonly', 'accountant', 'support', 'reseller'];
+function requireStaff(req, res, next) {
+  if (!STAFF_ROLES.includes(req.user.role)) {
+    return res.status(403).json({ error: 'Insufficient permissions' });
+  }
+  next();
+}
+// ===========================================================================
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { username, password } = req.body;
+    if (!username || !password) {
+      return res.status(400).json({ error: 'Username and password required' });
+    }
+
+    let actor = null;
+    let actorType = '';
+
+    // 1. Try admin
+    const adminResult = await pool.query(
+      'SELECT * FROM admins WHERE username = $1 AND is_active = true',
+      [username]
+    );
+    if (adminResult.rows.length > 0) {
+      actor = adminResult.rows[0];
+      actorType = 'admin';
+    }
+
+    // 2. Try reseller
+    if (!actor) {
+      const resellerResult = await pool.query(
+        'SELECT * FROM resellers WHERE username = $1 AND status = $2',
+        [username, 'active']
+      );
+      if (resellerResult.rows.length > 0) {
+        actor = resellerResult.rows[0];
+        actorType = 'reseller';
+      }
+    }
+
+    // 3. Try customer
+    if (!actor) {
+      const customerResult = await pool.query(
+        'SELECT * FROM customers WHERE username = $1',
+        [username]
+      );
+      if (customerResult.rows.length > 0) {
+        actor = customerResult.rows[0];
+        actorType = 'customer';
+      }
+    }
+
+    if (!actor) {
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
+
+    const valid = await bcrypt.compare(password, actor.password_hash);
+    if (!valid) {
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
+
+    // The JWT carries the ACTOR's real role: for admins that is the role
+    // column from the admins table (admin / operator / readonly), so
+    // requireRole() checks reflect the stored permissions.
+    const tokenRole = actorType === 'admin' ? (actor.role || 'admin') : actorType;
+
+    const token = jwt.sign(
+      { id: actor.id, username: actor.username, role: tokenRole, actorType, tenant_id: actor.tenant_id || null },
+      JWT_SECRET,
+      { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
+    );
+
+    const userInfo = { id: actor.id, username: actor.username, role: tokenRole, tenant_id: actor.tenant_id || null };
+    if (actorType === 'customer') userInfo.plan_id = actor.plan_id;
+    if (actorType === 'reseller') userInfo.company_name = actor.company_name;
+
+    res.json({ token, user: userInfo });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Login failed' });
+  }
+});
+
+app.get('/api/auth/me', authenticateToken, async (req, res) => {
+  res.json({ user: req.user });
+});
+
+// ===========================================================================
+// CUSTOMERS
+// ===========================================================================
+app.get('/api/customers', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT c.id, c.username, c.email, c.phone, c.status, c.credit_balance,
+             c.mac_address, c.created_at, c.updated_at,
+             p.name AS plan_name, p.speed_download_kbps, p.speed_upload_kbps
+      FROM customers c
+      LEFT JOIN plans p ON c.plan_id = p.id
+      WHERE c.tenant_id = $1
+      ORDER BY c.created_at DESC
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch customers' });
+  }
+});
+
+app.get('/api/customers/:id', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT c.*, p.name AS plan_name
+      FROM customers c
+      LEFT JOIN plans p ON c.plan_id = p.id
+      WHERE c.id = $1 AND c.tenant_id = $2
+    `, [req.params.id, req.tenant.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Customer not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch customer' });
+  }
+});
+
+app.post('/api/customers', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const { username, password, email, phone, plan_id, mac_address } = req.body;
+    if (!username || !password) {
+      return res.status(400).json({ error: 'Username and password required' });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+
+    const result = await pool.query(`
+      INSERT INTO customers (username, password_hash, email, phone, plan_id, mac_address, tenant_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      RETURNING id, username, email, phone, status, credit_balance, mac_address, created_at
+    `, [username, passwordHash, email, phone, plan_id, mac_address, req.tenant.id]);
+
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'Username already exists' });
+    }
+    res.status(500).json({ error: 'Failed to create customer' });
+  }
+});
+
+app.patch('/api/customers/:id', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const { status, plan_id, credit_balance, mac_address, expiry_date, grace_period_days, simultaneous_sessions, static_ip } = req.body;
+    const updates = [];
+    const values = [];
+    let idx = 1;
+
+    if (status !== undefined) { updates.push(`status = $${idx++}`); values.push(status); }
+    if (plan_id !== undefined) { updates.push(`plan_id = $${idx++}`); values.push(plan_id); }
+    if (credit_balance !== undefined) { updates.push(`credit_balance = $${idx++}`); values.push(credit_balance); }
+    if (mac_address !== undefined) { updates.push(`mac_address = $${idx++}`); values.push(mac_address); }
+    if (expiry_date !== undefined) { updates.push(`expiry_date = $${idx++}`); values.push(expiry_date); }
+    if (grace_period_days !== undefined) { updates.push(`grace_period_days = $${idx++}`); values.push(grace_period_days); }
+    if (simultaneous_sessions !== undefined) { updates.push(`simultaneous_sessions = $${idx++}`); values.push(simultaneous_sessions); }
+    if (static_ip !== undefined) { updates.push(`static_ip = $${idx++}`); values.push(static_ip); }
+
+    if (updates.length === 0) return res.status(400).json({ error: 'No fields to update' });
+
+    updates.push(`updated_at = NOW()`);
+    values.push(req.params.id, req.tenant.id);
+
+    const result = await pool.query(
+      `UPDATE customers SET ${updates.join(', ')} WHERE id = $${idx++} AND tenant_id = $${idx} RETURNING *`,
+      values
+    );
+
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Customer not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to update customer' });
+  }
+});
+
+// ===========================================================================
+// PLANS
+// ===========================================================================
+app.get('/api/plans', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM plans WHERE tenant_id = $1 ORDER BY price ASC', [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch plans' });
+  }
+});
+
+app.post('/api/plans', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const { name, description, price, currency, billing_cycle, speed_download_kbps, speed_upload_kbps, data_limit_mb } = req.body;
+    const result = await pool.query(`
+      INSERT INTO plans (name, description, price, currency, billing_cycle, speed_download_kbps, speed_upload_kbps, data_limit_mb, tenant_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      RETURNING *
+    `, [name, description, price, currency, billing_cycle, speed_download_kbps, speed_upload_kbps, data_limit_mb, req.tenant.id]);
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to create plan' });
+  }
+});
+
+// ===========================================================================
+// MIKROTIK DEVICES
+// ===========================================================================
+app.get('/api/devices', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM mikrotik_devices WHERE tenant_id = $1 ORDER BY name ASC', [req.tenant.id]);
+    res.json(result.rows.map(sanitizeDevice));
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch devices' });
+  }
+});
+
+app.post('/api/devices', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const { name, ip_address, secret, model, location } = req.body;
+    if (!name || !ip_address || !secret) {
+      return res.status(400).json({ error: 'name, ip_address and secret are required' });
+    }
+    const result = await pool.query(`
+      INSERT INTO mikrotik_devices (name, ip_address, secret, model, location, tenant_id)
+      VALUES ($1, $2, $3, $4, $5, $6)
+      RETURNING *
+    `, [name, ip_address, secret, model, location, req.tenant.id]);
+    res.status(201).json(sanitizeDevice(result.rows[0]));
+  } catch (err) {
+    console.error(err);
+    if (err.code === '23505') return res.status(409).json({ error: 'A device with this IP already exists' });
+    if (err.code === '22P02') return res.status(400).json({ error: 'ip_address is not a valid IP' });
+    res.status(500).json({ error: 'Failed to create device' });
+  }
+});
+
+// Update a device (never exposes/accepts wg_private_key here — that is set
+// by the WireGuard onboarding endpoint only)
+app.patch('/api/devices/:id', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const allowed = {
+      name: 'name', ip_address: 'ip_address', secret: 'secret', model: 'model',
+      location: 'location', api_enabled: 'apiEnabled', api_port: 'apiPort',
+      api_username: 'apiUsername', api_password: 'apiPassword',
+      wg_enabled: 'wgEnabled', wg_public_key: 'wgPublicKey'
+    };
+    const updates = [];
+    const values = [];
+    let idx = 1;
+    for (const [column, bodyKey] of Object.entries(allowed)) {
+      if (req.body[bodyKey] !== undefined) {
+        updates.push(`${column} = $${idx++}`);
+        values.push(req.body[bodyKey]);
+      }
+    }
+    if (updates.length === 0) return res.status(400).json({ error: 'No fields to update' });
+
+    updates.push('updated_at = NOW()');
+    values.push(req.params.id, req.tenant.id);
+    const result = await pool.query(
+      `UPDATE mikrotik_devices SET ${updates.join(', ')} WHERE id = $${idx++} AND tenant_id = $${idx} RETURNING *`,
+      values
+    );
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Device not found' });
+    res.json(sanitizeDevice(result.rows[0]));
+  } catch (err) {
+    console.error(err);
+    if (err.code === '22P02') return res.status(400).json({ error: 'ip_address is not a valid IP' });
+    res.status(500).json({ error: 'Failed to update device' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WireGuard onboarding (routers behind NAT/CGNAT)
+// ---------------------------------------------------------------------------
+
+// Generate the router's keypair, assign a tunnel IP, enable the tunnel.
+// Returns everything needed: the router-side script and the server-side peer
+// config to install on whatever terminates WireGuard next to this app.
+app.post('/api/devices/:id/wireguard/generate', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const wgCfg = wireguardService.getConfig();
+    const missing = [];
+    if (!wgCfg.serverPublicKey) missing.push('WG_SERVER_PUBLIC_KEY');
+    if (!wgCfg.endpointHost) missing.push('WG_ENDPOINT_HOST');
+    if (missing.length > 0) {
+      return res.status(400).json({
+        error: `Server-side WireGuard is not configured. Set ${missing.join(' and ')} in the environment (see .env.example).`
+      });
+    }
+
+    const deviceResult = await pool.query(
+      'SELECT * FROM mikrotik_devices WHERE id = $1 AND tenant_id = $2',
+      [req.params.id, req.tenant.id]
+    );
+    if (deviceResult.rows.length === 0) return res.status(404).json({ error: 'Device not found' });
+    const device = deviceResult.rows[0];
+
+    const keypair = wireguardService.generateKeypair();
+    const tunnelIp = device.wg_tunnel_ip
+      ? String(device.wg_tunnel_ip).split('/')[0]
+      : await wireguardService.allocateTunnelIp(pool);
+    const wgPort = device.wg_port || (20000 + Math.floor(Math.random() * 20000));
+
+    const updated = await pool.query(`
+      UPDATE mikrotik_devices
+      SET wg_enabled = true, wg_public_key = $1, wg_private_key = $2,
+          wg_tunnel_ip = $3, wg_port = $4, updated_at = NOW()
+      WHERE id = $5
+      RETURNING *
+    `, [keypair.publicKey, keypair.privateKey, tunnelIp, wgPort, device.id]);
+    const updatedDevice = updated.rows[0];
+
+    res.json({
+      device: sanitizeDevice(updatedDevice),
+      tunnelIp,
+      routerPublicKey: keypair.publicKey,
+      serverPeerConfig: wireguardService.renderServerPeerConfig(updatedDevice),
+      setupScript: buildDeviceSetupScript(updatedDevice, wgCfg)
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'WireGuard onboarding failed: ' + err.message });
+  }
+});
+
+// Server-side peer config for an already-onboarded device
+app.get('/api/devices/:id/wireguard/peer-config', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const deviceResult = await pool.query(
+      'SELECT * FROM mikrotik_devices WHERE id = $1 AND tenant_id = $2',
+      [req.params.id, req.tenant.id]
+    );
+    if (deviceResult.rows.length === 0) return res.status(404).json({ error: 'Device not found' });
+    const device = deviceResult.rows[0];
+    if (!device.wg_public_key || !device.wg_tunnel_ip) {
+      return res.status(409).json({ error: 'WireGuard not onboarded for this device yet — call POST /api/devices/:id/wireguard/generate first' });
+    }
+    res.json({ peerConfig: wireguardService.renderServerPeerConfig(device) });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to render peer config' });
+  }
+});
+
+/** Strip secrets that must never leave the server in list/detail responses. */
+function sanitizeDevice(row) {
+  if (!row) return row;
+  const { wg_private_key, api_password, ...rest } = row;
+  return rest;
+}
+
+/** Build the paste-ready RouterOS script; tunnel mode when WG is onboarded. */
+function buildDeviceSetupScript(device, wgCfg) {
+  const serverIp = process.env.SERVER_IP || '192.168.1.100';
+  const tunnelReady = device.wg_enabled && device.wg_public_key && device.wg_tunnel_ip &&
+    wgCfg.serverPublicKey && wgCfg.endpointHost;
+  return generateSetupScript({
+    device,
+    serverIp,
+    radiusSecret: device.secret,
+    wg: tunnelReady ? wgCfg : null
+  });
+}
+
+// ===========================================================================
+// SESSIONS
+// ===========================================================================
+app.get('/api/sessions', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const { active } = req.query;
+    let query = `
+      SELECT s.id, s.session_id, s.calling_station_id, s.framed_ip_address,
+             s.input_octets, s.output_octets, s.start_time, s.stop_time,
+             s.is_active, c.username AS customer_name, d.name AS device_name
+      FROM sessions s
+      JOIN customers c ON s.customer_id = c.id
+      JOIN mikrotik_devices d ON s.device_id = d.id
+      WHERE s.tenant_id = $1
+    `;
+    const params = [req.tenant.id];
+    if (active === 'true') {
+      query += ' AND s.is_active = true';
+    }
+    query += ' ORDER BY s.start_time DESC';
+    const result = await pool.query(query, params);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch sessions' });
+  }
+});
+
+// ===========================================================================
+// INVOICES
+// ===========================================================================
+app.get('/api/invoices', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT i.*, c.username AS customer_name, p.name AS plan_name
+      FROM invoices i
+      JOIN customers c ON i.customer_id = c.id
+      LEFT JOIN plans p ON i.plan_id = p.id
+      WHERE i.tenant_id = $1
+      ORDER BY i.issue_date DESC
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch invoices' });
+  }
+});
+
+// ===========================================================================
+// PAYMENTS
+// ===========================================================================
+// Create a payment intent / checkout session for an invoice
+app.post('/api/payments/create', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const { invoiceId, amount, successUrl, cancelUrl, description } = req.body;
+
+    if (!invoiceId || amount === undefined) {
+      return res.status(400).json({ error: 'invoiceId and amount are required' });
+    }
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({ error: 'amount must be a positive number' });
+    }
+
+    // Verify invoice exists in THIS tenant and is unpaid
+    const invoiceResult = await pool.query(
+      'SELECT i.*, c.id AS customer_id FROM invoices i JOIN customers c ON i.customer_id = c.id WHERE i.id = $1 AND i.tenant_id = $2',
+      [invoiceId, req.tenant.id]
+    );
+    if (invoiceResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Invoice not found' });
+    }
+    const invoice = invoiceResult.rows[0];
+    if (invoice.status === 'paid') {
+      return res.status(409).json({ error: 'Invoice already paid' });
+    }
+
+    const idempotencyKey = `inv_${invoiceId}_${uuidv4()}`;
+
+    const payment = await paymentGateway.createPayment({
+      amount: numericAmount,
+      customerId: invoice.customer_id,
+      invoiceId,
+      idempotencyKey,
+      metadata: {
+        successUrl,
+        cancelUrl,
+        description: description || `Payment for invoice ${invoiceId}`
+      }
+    });
+
+    // Store pending payment record
+    await pool.query(`
+      INSERT INTO payments (invoice_id, customer_id, amount, currency, method, provider, intent_id, idempotency_key, status, tenant_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9)
+    `, [invoiceId, invoice.customer_id, numericAmount, PAYMENT_CURRENCY, payment.provider, payment.provider, payment.intentId, idempotencyKey, req.tenant.id]);
+
+    res.json({
+      paymentId: payment.intentId,
+      checkoutUrl: payment.checkoutUrl,
+      amount: payment.amount,
+      currency: payment.currency,
+      provider: payment.provider,
+      idempotencyKey
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to create payment' });
+  }
+});
+
+// Manual payment recording (cash, bank transfer, mobile money, etc.)
+app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { invoiceId, amount, currency, method, reference } = req.body;
+
+    if (!invoiceId || amount === undefined || !method) {
+      return res.status(400).json({ error: 'invoiceId, amount, method required' });
+    }
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({ error: 'amount must be a positive number' });
+    }
+
+    await client.query('BEGIN');
+
+    // Invoice must exist in this tenant; lock it while we record the payment
+    const invoiceResult = await client.query(
+      'SELECT id, customer_id, amount, status FROM invoices WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+      [invoiceId, req.tenant.id]
+    );
+    if (invoiceResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Invoice not found' });
+    }
+    const invoice = invoiceResult.rows[0];
+    if (invoice.status === 'paid') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Invoice already paid' });
+    }
+
+    // A supplied reference doubles as the idempotency key (UNIQUE): replaying
+    // the same reference is rejected instead of double-recording.
+    const idempotencyKey = reference ? `manual_ref_${reference}` : `manual_${invoiceId}_${uuidv4()}`;
+
+    let payment;
+    try {
+      const result = await client.query(`
+        INSERT INTO payments (invoice_id, customer_id, amount, currency, method, provider, reference, idempotency_key, status, tenant_id)
+        VALUES ($1, $2, $3, $4, $5, 'manual', $6, $7, 'completed', $8)
+        RETURNING *
+      `, [invoiceId, invoice.customer_id, numericAmount, currency || PAYMENT_CURRENCY, method, reference || null, idempotencyKey, req.tenant.id]);
+      payment = result.rows[0];
+    } catch (err) {
+      await client.query('ROLLBACK');
+      if (err.code === '23505') return res.status(409).json({ error: 'Duplicate payment reference' });
+      throw err;
+    }
+
+    // Mark paid once completed payments cover the invoice total (supports
+    // partial payments), then activate the customer.
+    const totals = await client.query(
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND status = 'completed'",
+      [invoiceId]
+    );
+    const paidTotal = parseFloat(totals.rows[0].paid);
+    const fullyPaid = paidTotal >= parseFloat(invoice.amount);
+
+    if (fullyPaid) {
+      await client.query("UPDATE invoices SET status = 'paid', paid_date = NOW() WHERE id = $1", [invoiceId]);
+      await client.query("UPDATE customers SET status = 'active', updated_at = NOW() WHERE id = $1", [invoice.customer_id]);
+    }
+
+    await client.query('COMMIT');
+
+    res.status(201).json({
+      payment,
+      invoicePaid: fullyPaid,
+      message: fullyPaid ? 'Manual payment recorded and customer activated' : 'Partial payment recorded'
+    });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error(err);
+    res.status(500).json({ error: 'Manual payment failed' });
+  } finally {
+    client.release();
+  }
+});
+
+// List payments
+app.get('/api/payments', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const { customerId, invoiceId } = req.query;
+    let query = `
+      SELECT p.*, i.invoice_number, c.username AS customer_name
+      FROM payments p
+      JOIN invoices i ON p.invoice_id = i.id
+      JOIN customers c ON p.customer_id = c.id
+      WHERE p.tenant_id = $1
+    `;
+    const params = [req.tenant.id];
+    const conditions = [];
+    if (customerId) { conditions.push(`p.customer_id = $${params.length + 1}`); params.push(customerId); }
+    if (invoiceId) { conditions.push(`p.invoice_id = $${params.length + 1}`); params.push(invoiceId); }
+    if (conditions.length > 0) query += ' AND ' + conditions.join(' AND ');
+    query += ' ORDER BY p.paid_at DESC';
+    const result = await pool.query(query, params);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch payments' });
+  }
+});
+
+// ===========================================================================
+// WEBHOOKS (payment provider callbacks)
+// ===========================================================================
+
+// Shared helper: complete a payment from a verified webhook event.
+// Derives tenant from the invoice, records the payment idempotently,
+// marks the invoice paid and activates the customer — in one transaction.
+async function completeWebhookPayment({ provider, invoiceId, customerId, amount, currency, intentId }) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const invoiceResult = await client.query(
+      'SELECT id, customer_id, tenant_id, amount, status FROM invoices WHERE id = $1 FOR UPDATE',
+      [invoiceId]
+    );
+    if (invoiceResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'Invoice not found' };
+    }
+    const invoice = invoiceResult.rows[0];
+
+    // Don't trust webhook metadata blindly: the payment must reference the
+    // invoice's own customer.
+    if (String(invoice.customer_id) !== String(customerId)) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'Customer does not match invoice' };
+    }
+
+    const existingPayment = await client.query('SELECT id FROM payments WHERE intent_id = $1', [intentId]);
+    if (existingPayment.rows.length === 0) {
+      await client.query(`
+        INSERT INTO payments (invoice_id, customer_id, amount, currency, method, provider, intent_id, idempotency_key, status, tenant_id)
+        VALUES ($1, $2, $3, $4, 'card', $5, $6, $7, 'completed', $8)
+      `, [invoiceId, customerId, amount, currency, provider, intentId, `${provider}_${intentId}`, invoice.tenant_id]);
+
+      await client.query(
+        "UPDATE invoices SET status = 'paid', paid_date = NOW() WHERE id = $1 AND status != 'paid'",
+        [invoiceId]
+      );
+      await client.query(
+        "UPDATE customers SET status = 'active', updated_at = NOW() WHERE id = $1",
+        [customerId]
+      );
+    }
+
+    await client.query('COMMIT');
+    return { ok: true, duplicate: existingPayment.rows.length > 0 };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+if (PAYMENT_PROVIDER === 'stripe') {
+  app.post('/api/webhooks/stripe', async (req, res) => {
+    try {
+      const signature = req.headers['stripe-signature'];
+      if (!signature) {
+        return res.status(400).json({ error: 'Missing Stripe signature' });
+      }
+      if (!req.rawBody) {
+        return res.status(400).json({ error: 'Missing raw request body' });
+      }
+
+      let event;
+      try {
+        event = paymentGateway.verifyWebhook({ rawBody: req.rawBody, signature });
+      } catch (err) {
+        console.error('❌ Webhook verification failed:', err.message);
+        return res.status(400).json({ error: 'Invalid signature' });
+      }
+
+      const { id: eventId, type, data } = event;
+
+      // Idempotency: UNIQUE(provider, event_id) makes concurrent replays safe
+      try {
+        await pool.query(
+          'INSERT INTO webhook_events (provider, event_id, event_type, processed) VALUES ($1, $2, $3, false)',
+          ['stripe', eventId, type]
+        );
+      } catch (err) {
+        if (err.code === '23505') return res.json({ received: true, duplicate: true });
+        throw err;
+      }
+
+      if (type === 'checkout.session.completed') {
+        const session = data; // verifyWebhook returns event.data.object
+        const customerId = session.metadata?.customerId;
+        const invoiceId = session.metadata?.invoiceId;
+        const amount = session.amount_total
+          ? paymentGateway.fromSmallestUnit(session.amount_total, session.currency || PAYMENT_CURRENCY)
+          : 0;
+
+        if (customerId && invoiceId) {
+          const result = await completeWebhookPayment({
+            provider: 'stripe', invoiceId, customerId, amount,
+            currency: (session.currency || PAYMENT_CURRENCY).toUpperCase(),
+            intentId: session.id
+          });
+          if (result.ok && !result.duplicate) {
+            console.log(`✅ Payment activated customer ${customerId} for invoice ${invoiceId}`);
+          }
+        }
+      }
+
+      await pool.query(
+        'UPDATE webhook_events SET processed = true, processed_at = NOW(), response_status = 200 WHERE provider = $1 AND event_id = $2',
+        ['stripe', eventId]
+      );
+      res.json({ received: true });
+    } catch (err) {
+      console.error('❌ Webhook handler error:', err.message);
+      res.status(500).json({ error: 'Webhook handler failed' });
+    }
+  });
+}
+
+// Mock webhook: development only. NEVER registered in production or when a
+// real payment provider is configured — it completes payments without proof.
+if (PAYMENT_PROVIDER === 'mock' && process.env.NODE_ENV !== 'production') {
+  app.post('/api/webhooks/mock', async (req, res) => {
+    try {
+      const { type, data } = req.body || {};
+      if (!data || !data.id) {
+        return res.status(400).json({ error: 'data.id required' });
+      }
+      const eventId = data.id;
+
+      try {
+        await pool.query(
+          'INSERT INTO webhook_events (provider, event_id, event_type, processed) VALUES ($1, $2, $3, false)',
+          ['mock', eventId, type]
+        );
+      } catch (err) {
+        if (err.code === '23505') return res.json({ received: true, duplicate: true });
+        throw err;
+      }
+
+      if (type === 'checkout.session.completed' && data.metadata) {
+        await completeWebhookPayment({
+          provider: 'mock',
+          invoiceId: data.metadata.invoiceId,
+          customerId: data.metadata.customerId,
+          amount: data.amount || 0,
+          currency: PAYMENT_CURRENCY,
+          intentId: data.id
+        });
+      }
+
+      await pool.query(
+        'UPDATE webhook_events SET processed = true, processed_at = NOW() WHERE provider = $1 AND event_id = $2',
+        ['mock', eventId]
+      );
+      res.json({ received: true });
+    } catch (err) {
+      console.error('❌ Mock webhook error:', err.message);
+      res.status(500).json({ error: 'Mock webhook failed' });
+    }
+  });
+}
+
+// ===========================================================================
+// VOUCHERS (prepaid scratch cards / access codes)
+// ===========================================================================
+const crypto = require('crypto');
+const ALPHANUM = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no ambiguous chars
+function generateVoucherCode(len = 10) {
+  let code = '';
+  for (let i = 0; i < len; i++) {
+    code += ALPHANUM[crypto.randomInt(ALPHANUM.length)];
+  }
+  return `VOUCH-${code}`;
+}
+
+// Generate a batch of vouchers
+app.post('/api/vouchers/generate', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const { count, planId, amountPaid, currency, expiresInDays, batchId, maxUses = 1 } = req.body;
+
+    if (!count || count < 1 || count > 1000) {
+      return res.status(400).json({ error: 'count must be between 1 and 1000' });
+    }
+    if (!planId) {
+      return res.status(400).json({ error: 'planId required' });
+    }
+
+    // Verify plan exists in this tenant
+    const planResult = await pool.query('SELECT id, price, currency FROM plans WHERE id = $1 AND tenant_id = $2', [planId, req.tenant.id]);
+    if (planResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Plan not found' });
+    }
+    const plan = planResult.rows[0];
+
+    const finalBatchId = batchId || `batch_${Date.now()}`;
+    const finalAmount = amountPaid !== undefined ? amountPaid : plan.price;
+    const finalCurrency = currency || plan.currency;
+    const expiresAt = expiresInDays ? new Date(Date.now() + expiresInDays * 86400000) : null;
+
+    const vouchers = [];
+    for (let i = 0; i < count; i++) {
+      let inserted = null;
+      // Rely on the UNIQUE(code) constraint; retry a few times on collision
+      for (let attempts = 0; attempts < 10 && !inserted; attempts++) {
+        const code = generateVoucherCode();
+        try {
+          const insert = await pool.query(`
+            INSERT INTO vouchers (code, plan_id, amount_paid, currency, expires_at, max_uses, batch_id, created_by, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            RETURNING id, code, plan_id, amount_paid, currency, status, expires_at, max_uses, batch_id, created_at
+          `, [code, planId, finalAmount, finalCurrency, expiresAt, maxUses, finalBatchId, req.user.id, req.tenant.id]);
+          inserted = insert.rows[0];
+        } catch (err) {
+          if (err.code !== '23505') throw err; // unique violation => retry
+        }
+      }
+      if (!inserted) throw new Error('Failed to generate unique voucher code');
+      vouchers.push(inserted);
+    }
+
+    res.status(201).json({
+      batchId: finalBatchId,
+      count: vouchers.length,
+      vouchers
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Voucher generation failed' });
+  }
+});
+
+// List vouchers
+app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const { status, batchId, planId } = req.query;
+    let query = `
+      SELECT v.*, p.name AS plan_name, p.speed_download_kbps, p.speed_upload_kbps,
+             c.username AS redeemed_by_username
+      FROM vouchers v
+      LEFT JOIN plans p ON v.plan_id = p.id
+      LEFT JOIN customers c ON v.redeemed_by = c.id
+      WHERE v.tenant_id = $1
+    `;
+    const params = [req.tenant.id];
+    const conditions = [];
+    if (status) { conditions.push(`v.status = $${params.length + 1}`); params.push(status); }
+    if (batchId) { conditions.push(`v.batch_id = $${params.length + 1}`); params.push(batchId); }
+    if (planId) { conditions.push(`v.plan_id = $${params.length + 1}`); params.push(planId); }
+    if (conditions.length > 0) query += ' AND ' + conditions.join(' AND ');
+    query += ' ORDER BY v.created_at DESC';
+    const result = await pool.query(query, params);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch vouchers' });
+  }
+});
+
+// Redeem a voucher (customer self-service)
+app.post('/api/vouchers/redeem', authenticateToken, requireRole('customer'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { code } = req.body;
+    const customerId = req.user.id;
+
+    if (!code) {
+      return res.status(400).json({ error: 'Voucher code required' });
+    }
+
+    await client.query('BEGIN');
+
+    // Atomically claim the voucher: the conditional UPDATE means concurrent
+    // redemptions of the same code can't both succeed.
+    const voucherResult = await client.query(`
+      UPDATE vouchers
+      SET used_count = used_count + 1,
+          redeemed_by = $1,
+          redeemed_at = NOW(),
+          status = CASE WHEN used_count + 1 >= max_uses THEN 'redeemed' ELSE status END
+      WHERE code = $2
+        AND tenant_id = $3
+        AND status = 'unused'
+        AND used_count < max_uses
+        AND (expires_at IS NULL OR expires_at > NOW())
+      RETURNING *
+    `, [customerId, code, req.tenant.id]);
+
+    if (voucherResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      // Distinguish "not found" from "not redeemable" without leaking other tenants' codes
+      const exists = await pool.query('SELECT id FROM vouchers WHERE code = $1 AND tenant_id = $2', [code, req.tenant.id]);
+      if (exists.rows.length === 0) return res.status(404).json({ error: 'Voucher not found' });
+      return res.status(409).json({ error: 'Voucher already redeemed, expired, or usage limit reached' });
+    }
+    const voucher = voucherResult.rows[0];
+
+    const planResult = await client.query('SELECT * FROM plans WHERE id = $1', [voucher.plan_id]);
+    if (planResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Voucher plan not found' });
+    }
+    const plan = planResult.rows[0];
+
+    // The customer must exist and belong to the same tenant
+    const customerResult = await client.query(
+      'UPDATE customers SET plan_id = $1, status = $2, updated_at = NOW() WHERE id = $3 AND tenant_id = $4 RETURNING id',
+      [voucher.plan_id, 'active', customerId, req.tenant.id]
+    );
+    if (customerResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Customer not found' });
+    }
+
+    // Invoice record for the voucher sale
+    await client.query(`
+      INSERT INTO invoices (customer_id, plan_id, amount, currency, status, description, issue_date, tenant_id)
+      VALUES ($1, $2, $3, $4, 'paid', $5, NOW(), $6)
+    `, [customerId, voucher.plan_id, voucher.amount_paid, voucher.currency, `Voucher redeem: ${code}`, req.tenant.id]);
+
+    await client.query('COMMIT');
+
+    res.json({
+      voucher: { code: voucher.code, status: voucher.status },
+      plan: { name: plan.name, speed_download_kbps: plan.speed_download_kbps, speed_upload_kbps: plan.speed_upload_kbps },
+      message: 'Voucher redeemed successfully. Account activated.'
+    });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error(err);
+    res.status(500).json({ error: 'Voucher redemption failed' });
+  } finally {
+    client.release();
+  }
+});
+
+// ===========================================================================
+// CUSTOMER PORTAL (self-service)
+// ===========================================================================
+app.get('/api/customer/me', authenticateToken, async (req, res) => {
+  try {
+    // Customer authenticates with their own credentials (username/pass), not admin JWT
+    // This endpoint is for customers who logged in via customer portal
+    const result = await pool.query(`
+      SELECT c.id, c.username, c.email, c.phone, c.status, c.credit_balance,
+             c.mac_address, c.expiry_date, c.grace_period_days, c.simultaneous_sessions,
+             c.static_ip, c.created_at, c.updated_at,
+             p.id AS plan_id, p.name AS plan_name, p.speed_download_kbps,
+             p.speed_upload_kbps, p.data_limit_mb, p.price, p.currency
+      FROM customers c
+      LEFT JOIN plans p ON c.plan_id = p.id
+      WHERE c.id = $1
+    `, [req.user.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Customer not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch customer profile' });
+  }
+});
+
+app.get('/api/customer/usage', authenticateToken, async (req, res) => {
+  try {
+    // Get usage from accounting records for this customer's sessions
+    const result = await pool.query(`
+      SELECT s.session_id, s.start_time, s.stop_time, s.input_octets, s.output_octets,
+             s.is_active, s.terminate_cause,
+             ar.acct_input_octets, ar.acct_output_octets
+      FROM sessions s
+      LEFT JOIN accounting_records ar ON ar.session_id = s.session_id
+      WHERE s.customer_id = $1
+      ORDER BY s.start_time DESC
+      LIMIT 50
+    `, [req.user.id]);
+
+    // Calculate totals
+    const totals = await pool.query(`
+      SELECT COALESCE(SUM(input_octets), 0) AS total_input,
+             COALESCE(SUM(output_octets), 0) AS total_output,
+             COUNT(*) AS total_sessions,
+             COUNT(*) FILTER (WHERE is_active = true) AS active_sessions
+      FROM sessions
+      WHERE customer_id = $1
+    `, [req.user.id]);
+
+    res.json({
+      sessions: result.rows,
+      totals: totals.rows[0]
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch usage' });
+  }
+});
+
+app.get('/api/customer/invoices', authenticateToken, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT i.id, i.invoice_number, i.amount, i.currency, i.status,
+             i.issue_date, i.due_date, i.paid_date, i.description,
+             p.name AS plan_name
+      FROM invoices i
+      LEFT JOIN plans p ON i.plan_id = p.id
+      WHERE i.customer_id = $1
+      ORDER BY i.issue_date DESC
+    `, [req.user.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch invoices' });
+  }
+});
+
+// ===========================================================================
+// PDF INVOICE
+// ===========================================================================
+app.get('/api/invoices/:id/pdf', authenticateToken, async (req, res) => {
+  try {
+    const invoiceResult = await pool.query(`
+      SELECT i.*, c.username, c.email, p.name AS plan_name
+      FROM invoices i
+      JOIN customers c ON i.customer_id = c.id
+      LEFT JOIN plans p ON i.plan_id = p.id
+      WHERE i.id = $1 AND i.tenant_id = $2
+    `, [req.params.id, req.tenant.id]);
+    if (invoiceResult.rows.length === 0) return res.status(404).json({ error: 'Invoice not found' });
+
+    const invoice = invoiceResult.rows[0];
+
+    // Authorization: customer can only access their own invoices
+    if (req.user.role === 'customer' && String(invoice.customer_id) !== String(req.user.id)) {
+      return res.status(404).json({ error: 'Invoice not found' });
+    }
+
+    const pdfBuffer = await generateInvoiceBuffer({
+      invoice,
+      customer: { username: invoice.username, email: invoice.email },
+      plan: invoice.plan_name ? { name: invoice.plan_name } : null
+    });
+
+    res.set({
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="invoice-${invoice.invoice_number}.pdf"`,
+      'Content-Length': pdfBuffer.length
+    });
+    res.send(pdfBuffer);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to generate PDF' });
+  }
+});
+
+// ===========================================================================
+// NOTIFICATIONS
+// ===========================================================================
+app.get('/api/notifications', authenticateToken, requireRole('admin', 'operator', 'accountant'), async (req, res) => {
+  try {
+    const { recipientType, channel, limit = 50 } = req.query;
+    let query = 'SELECT * FROM notification_log';
+    const params = [req.tenant.id];
+    const conditions = [`tenant_id = $1`];
+    if (recipientType) { conditions.push(`recipient_type = $${params.length + 1}`); params.push(recipientType); }
+    if (channel) { conditions.push(`channel = $${params.length + 1}`); params.push(channel); }
+    query += ' WHERE ' + conditions.join(' AND ');
+    query += ` ORDER BY sent_at DESC LIMIT $${params.length + 1}`;
+    params.push(parseInt(limit, 10));
+    const result = await pool.query(query, params);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch notifications' });
+  }
+});
+
+app.post('/api/notifications/send', authenticateToken, requireRole('admin', 'operator', 'accountant'), async (req, res) => {
+  try {
+    const { to, channel, templateName, subject, message, vars } = req.body;
+
+    if (!to) return res.status(400).json({ error: 'Recipient (to) required' });
+
+    const tenantId = req.tenant.id;
+    let result;
+    if (channel === 'sms') {
+      result = await notificationService.sendSMS({ to, message, templateName, vars, tenantId });
+    } else {
+      result = await notificationService.sendEmail({ to, templateName, vars, subjectOverride: subject, htmlOverride: message, tenantId });
+    }
+
+    res.json({ success: true, ...result });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Notification failed: ' + err.message });
+  }
+});
+
+// ===========================================================================
+// REPORTS
+// ===========================================================================
+app.get('/api/reports/revenue', authenticateToken, requireRole('admin', 'operator', 'accountant'), async (req, res) => {
+  try {
+    const { startDate, endDate } = req.query;
+    let query = `
+      SELECT DATE_TRUNC('day', issue_date) AS day,
+             COUNT(*) AS invoice_count,
+             COALESCE(SUM(amount) FILTER (WHERE status = 'paid'), 0) AS paid_revenue,
+             COALESCE(SUM(amount) FILTER (WHERE status = 'unpaid'), 0) AS unpaid_revenue,
+             COALESCE(SUM(amount) FILTER (WHERE status = 'overdue'), 0) AS overdue_revenue
+      FROM invoices
+    `;
+    const params = [req.tenant.id];
+    const conditions = [`tenant_id = $1`];
+    if (startDate) { conditions.push(`issue_date >= $${params.length + 1}`); params.push(startDate); }
+    if (endDate) { conditions.push(`issue_date <= $${params.length + 1}`); params.push(endDate); }
+    query += ' WHERE ' + conditions.join(' AND ');
+    query += ' GROUP BY day ORDER BY day ASC';
+    const result = await pool.query(query, params);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch revenue report' });
+  }
+});
+
+app.get('/api/reports/by-plan', authenticateToken, requireRole('admin', 'operator', 'accountant'), async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT p.name AS plan_name, p.price,
+             COUNT(i.id) AS invoice_count,
+             COALESCE(SUM(i.amount) FILTER (WHERE i.status = 'paid'), 0) AS revenue,
+             COUNT(c.id) AS customer_count
+      FROM plans p
+      LEFT JOIN invoices i ON i.plan_id = p.id
+      LEFT JOIN customers c ON c.plan_id = p.id
+      WHERE p.tenant_id = $1
+      GROUP BY p.id, p.name, p.price
+      ORDER BY revenue DESC
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch plan report' });
+  }
+});
+
+app.get('/api/reports/churn', authenticateToken, requireRole('admin', 'operator', 'accountant'), async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT status, COUNT(*) AS customer_count
+      FROM customers
+      WHERE tenant_id = $1
+      GROUP BY status
+      ORDER BY customer_count DESC
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch churn report' });
+  }
+});
+
+// ===========================================================================
+// RESELLERS / AGENTS
+// ===========================================================================
+app.get('/api/resellers', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT r.*, COUNT(c.id) AS customer_count
+      FROM resellers r
+      LEFT JOIN customers c ON c.reseller_id = r.id
+      WHERE r.tenant_id = $1
+      GROUP BY r.id
+      ORDER BY r.created_at DESC
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch resellers' });
+  }
+});
+
+app.post('/api/resellers', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const { username, password, email, phone, companyName, commissionRate } = req.body;
+    if (!username || !password) {
+      return res.status(400).json({ error: 'Username and password required' });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+
+    const result = await pool.query(`
+      INSERT INTO resellers (username, password_hash, email, phone, company_name, commission_rate, created_by, tenant_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      RETURNING id, username, email, phone, company_name, wallet_balance, commission_rate, status, created_at
+    `, [username, passwordHash, email, phone, companyName, commissionRate || 10.00, req.user.id, req.tenant.id]);
+
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    if (err.code === '23505') return res.status(409).json({ error: 'Username already exists' });
+    res.status(500).json({ error: 'Failed to create reseller' });
+  }
+});
+
+app.get('/api/resellers/:id/commissions', authenticateToken, requireRole('admin', 'reseller'), async (req, res) => {
+  try {
+    // Resellers can only see their own commissions
+    if (req.user.role === 'reseller' && req.user.id !== req.params.id) {
+      return res.status(403).json({ error: 'Not authorized' });
+    }
+
+    // The reseller must belong to this tenant
+    const resellerCheck = await pool.query(
+      'SELECT id FROM resellers WHERE id = $1 AND tenant_id = $2',
+      [req.params.id, req.tenant.id]
+    );
+    if (resellerCheck.rows.length === 0) {
+      return res.status(404).json({ error: 'Reseller not found' });
+    }
+
+    const result = await pool.query(`
+      SELECT ac.*, i.invoice_number, v.code AS voucher_code
+      FROM agent_commissions ac
+      LEFT JOIN invoices i ON ac.invoice_id = i.id
+      LEFT JOIN vouchers v ON ac.voucher_id = v.id
+      WHERE ac.reseller_id = $1
+      ORDER BY ac.created_at DESC
+    `, [req.params.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch commissions' });
+  }
+});
+
+// ===========================================================================
+// AUDIT LOG
+// ===========================================================================
+app.get('/api/audit-log', authenticateToken, requireRole('admin', 'accountant'), async (req, res) => {
+  try {
+    const { actorType, entityType, limit = 100 } = req.query;
+    let query = 'SELECT * FROM audit_log';
+    const params = [req.tenant.id];
+    const conditions = [`tenant_id = $1`];
+    if (actorType) { conditions.push(`actor_type = $${params.length + 1}`); params.push(actorType); }
+    if (entityType) { conditions.push(`entity_type = $${params.length + 1}`); params.push(entityType); }
+    query += ' WHERE ' + conditions.join(' AND ');
+    query += ` ORDER BY created_at DESC LIMIT $${params.length + 1}`;
+    params.push(parseInt(limit, 10));
+    const result = await pool.query(query, params);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch audit log' });
+  }
+});
+
+// ===========================================================================
+// TENANTS (Multi-tenancy - Phase 3)
+// ===========================================================================
+app.get('/api/tenants', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM tenants ORDER BY created_at DESC');
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch tenants' });
+  }
+});
+
+app.post('/api/tenants', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const { name, subdomain, brandName, brandLogoUrl, brandPrimaryColor, contactEmail, contactPhone, address, planTier, maxRouters, maxCustomers } = req.body;
+    if (!name || !subdomain) {
+      return res.status(400).json({ error: 'Name and subdomain required' });
+    }
+    const result = await pool.query(`
+      INSERT INTO tenants (name, subdomain, brand_name, brand_logo_url, brand_primary_color, contact_email, contact_phone, address, plan_tier, max_routers, max_customers)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      RETURNING *
+    `, [name, subdomain, brandName, brandLogoUrl, brandPrimaryColor, contactEmail, contactPhone, address, planTier || 'starter', maxRouters || 5, maxCustomers || 1000]);
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    if (err.code === '23505') return res.status(409).json({ error: 'Subdomain already exists' });
+    res.status(500).json({ error: 'Failed to create tenant' });
+  }
+});
+
+app.get('/api/tenants/:id', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM tenants WHERE id = $1', [req.params.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Tenant not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch tenant' });
+  }
+});
+
+app.patch('/api/tenants/:id', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const { name, brandName, brandLogoUrl, brandPrimaryColor, contactEmail, contactPhone, address, planTier, maxRouters, maxCustomers, subscriptionStatus, subscriptionEndsAt } = req.body;
+    const updates = [];
+    const values = [];
+    let idx = 1;
+    const fields = { name, brand_name: brandName, brand_logo_url: brandLogoUrl, brand_primary_color: brandPrimaryColor, contact_email: contactEmail, contact_phone: contactPhone, address, plan_tier: planTier, max_routers: maxRouters, max_customers: maxCustomers, subscription_status: subscriptionStatus, subscription_ends_at: subscriptionEndsAt };
+    for (const [key, val] of Object.entries(fields)) {
+      if (val !== undefined) { updates.push(`${key} = $${idx++}`); values.push(val); }
+    }
+    if (updates.length === 0) return res.status(400).json({ error: 'No fields to update' });
+    updates.push(`updated_at = NOW()`);
+    values.push(req.params.id);
+    const result = await pool.query(
+      `UPDATE tenants SET ${updates.join(', ')} WHERE id = $${idx} RETURNING *`,
+      values
+    );
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Tenant not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to update tenant' });
+  }
+});
+
+// ===========================================================================
+// PREPAID WALLET (Phase 3)
+// ===========================================================================
+app.get('/api/wallet/balance', authenticateToken, async (req, res) => {
+  try {
+    const customerId = (req.user.role === 'customer') ? req.user.id : req.query.customerId;
+    if (!customerId) return res.status(400).json({ error: 'customerId required' });
+    const balance = await walletService.getBalance(customerId, req.tenant.id);
+    res.json({ balance, currency: PAYMENT_CURRENCY });
+  } catch (err) {
+    if (err.message === 'Customer not found') return res.status(404).json({ error: 'Customer not found' });
+    console.error(err);
+    res.status(500).json({ error: 'Failed to get balance' });
+  }
+});
+
+// Staff-only: crediting a wallet without a payment would be free money, so
+// customers can NEVER top up their own wallet through this endpoint. Real
+// top-ups must flow through a payment provider webhook.
+app.post('/api/wallet/top-up', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const { customerId, amount, reference, description } = req.body;
+    const numericAmount = Number(amount);
+    if (!customerId || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({ error: 'customerId and a positive amount required' });
+    }
+    const result = await walletService.topUp({
+      customerId,
+      amount: numericAmount,
+      reference,
+      description: description || 'Wallet top-up',
+      tenantId: req.tenant.id
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (err.message === 'Customer not found') return res.status(404).json({ error: 'Customer not found' });
+    console.error(err);
+    res.status(500).json({ error: 'Top-up failed' });
+  }
+});
+
+app.post('/api/wallet/renew-plan', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const { customerId, planPrice, invoiceId } = req.body;
+    const numericPrice = Number(planPrice);
+    if (!customerId || !Number.isFinite(numericPrice) || numericPrice <= 0) {
+      return res.status(400).json({ error: 'customerId and a positive planPrice required' });
+    }
+    const result = await walletService.renewPlan({
+      customerId,
+      planPrice: numericPrice,
+      tenantId: req.tenant.id,
+      invoiceId
+    });
+    res.json(result);
+  } catch (err) {
+    if (err.message === 'Customer not found') return res.status(404).json({ error: 'Customer not found' });
+    console.error(err);
+    res.status(500).json({ error: 'Plan renewal failed' });
+  }
+});
+
+app.get('/api/wallet/transactions', authenticateToken, async (req, res) => {
+  try {
+    const customerId = (req.user.role === 'customer') ? req.user.id : req.query.customerId;
+    if (!customerId) return res.status(400).json({ error: 'customerId required' });
+    const limit = parseInt(req.query.limit, 10) || 50;
+    const transactions = await walletService.transactions(customerId, req.tenant.id, limit);
+    res.json(transactions);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch transactions' });
+  }
+});
+
+app.post('/api/wallet/auto-renew', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const results = await walletService.autoRenewExpiring();
+    res.json({ success: true, results });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Auto-renew failed: ' + err.message });
+  }
+});
+
+// ===========================================================================
+// SUPPORT TICKETS (Phase 3)
+// ===========================================================================
+app.post('/api/support/tickets', authenticateToken, async (req, res) => {
+  try {
+    const { subject, description, priority } = req.body;
+    if (!subject || !description) {
+      return res.status(400).json({ error: 'Subject and description required' });
+    }
+    let customerId = null;
+    let resellerId = null;
+    if (req.user.role === 'customer') customerId = req.user.id;
+    if (req.user.role === 'reseller') resellerId = req.user.id;
+
+    const ticket = await supportService.createTicket({
+      tenantId: req.tenant.id,
+      customerId,
+      resellerId,
+      subject,
+      description,
+      priority
+    });
+    res.status(201).json(ticket);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to create ticket' });
+  }
+});
+
+app.get('/api/support/tickets', authenticateToken, async (req, res) => {
+  try {
+    const { status, customerId, assignedTo, limit = 50, offset = 0 } = req.query;
+    // Customers may only list their OWN tickets; resellers only theirs
+    const effectiveCustomerId = (req.user.role === 'customer') ? req.user.id : customerId;
+    const tickets = await supportService.listTickets({
+      tenantId: req.tenant.id,
+      status,
+      customerId: effectiveCustomerId,
+      resellerId: (req.user.role === 'reseller') ? req.user.id : undefined,
+      assignedTo,
+      limit: parseInt(limit, 10),
+      offset: parseInt(offset, 10)
+    });
+    res.json(tickets);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch tickets' });
+  }
+});
+
+app.get('/api/support/tickets/:id', authenticateToken, async (req, res) => {
+  try {
+    const ticket = await supportService.getTicket(req.params.id, req.tenant.id);
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
+
+    if (req.user.role === 'customer') {
+      if (String(ticket.customer_id) !== String(req.user.id)) {
+        return res.status(404).json({ error: 'Ticket not found' });
+      }
+      // Customers must never see staff-only notes
+      ticket.messages = (ticket.messages || []).filter(m => !m.is_internal);
+    } else if (req.user.role === 'reseller' && String(ticket.reseller_id) !== String(req.user.id)) {
+      return res.status(404).json({ error: 'Ticket not found' });
+    }
+
+    res.json(ticket);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch ticket' });
+  }
+});
+
+app.post('/api/support/tickets/:id/messages', authenticateToken, async (req, res) => {
+  try {
+    const { message, isInternal } = req.body;
+    if (!message) return res.status(400).json({ error: 'Message required' });
+
+    // Ownership check: customers/resellers may only post on their own tickets
+    const ticket = await supportService.getTicket(req.params.id, req.tenant.id);
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
+    if (req.user.role === 'customer' && String(ticket.customer_id) !== String(req.user.id)) {
+      return res.status(404).json({ error: 'Ticket not found' });
+    }
+    if (req.user.role === 'reseller' && String(ticket.reseller_id) !== String(req.user.id)) {
+      return res.status(404).json({ error: 'Ticket not found' });
+    }
+
+    const senderType = req.user.role;
+    const senderId = req.user.id;
+    const senderName = req.user.username;
+    // Only staff can create internal (staff-only) notes
+    const staffSender = STAFF_ROLES.includes(senderType);
+
+    const msg = await supportService.addMessage({
+      ticketId: req.params.id,
+      senderType,
+      senderId,
+      senderName,
+      message,
+      isInternal: staffSender && isInternal === true
+    });
+    res.status(201).json(msg);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to add message' });
+  }
+});
+
+app.patch('/api/support/tickets/:id', authenticateToken, requireRole('admin', 'operator', 'support'), async (req, res) => {
+  try {
+    const { status, assignedTo, priority } = req.body;
+    const ticket = await supportService.updateTicket(req.params.id, req.tenant.id, { status, assignedTo, priority });
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
+    res.json(ticket);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to update ticket' });
+  }
+});
+
+app.get('/api/support/tickets/stats', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const stats = await supportService.stats(req.tenant.id);
+    res.json(stats);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch ticket stats' });
+  }
+});
+
+// ===========================================================================
+// PROMO CODES (Phase 3)
+// ===========================================================================
+app.post('/api/promo-codes', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const { code, description, discountType, discountValue, appliesTo, planId, maxUses, validUntil } = req.body;
+    if (!code || !discountType || !discountValue) {
+      return res.status(400).json({ error: 'code, discountType, discountValue required' });
+    }
+    const result = await pool.query(`
+      INSERT INTO promo_codes (tenant_id, code, description, discount_type, discount_value, applies_to, plan_id, max_uses, valid_until, created_by)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      RETURNING *
+    `, [req.tenant.id, code, description, discountType, discountValue, appliesTo || 'all', planId, maxUses, validUntil, req.user.id]);
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    if (err.code === '23505') return res.status(409).json({ error: 'Promo code already exists' });
+    res.status(500).json({ error: 'Failed to create promo code' });
+  }
+});
+
+app.get('/api/promo-codes', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT * FROM promo_codes WHERE tenant_id = $1 ORDER BY created_at DESC',
+      [req.tenant.id]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch promo codes' });
+  }
+});
+
+app.post('/api/promo-codes/validate', authenticateToken, async (req, res) => {
+  try {
+    const { code } = req.body;
+    if (!code) return res.status(400).json({ error: 'code required' });
+
+    const result = await pool.query(`
+      SELECT * FROM promo_codes
+      WHERE code = $1 AND tenant_id = $2 AND is_active = true
+    `, [code, req.tenant.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Promo code not found or inactive' });
+
+    const promo = result.rows[0];
+    const now = new Date();
+    if (promo.valid_until && new Date(promo.valid_until) < now) {
+      return res.status(409).json({ error: 'Promo code expired' });
+    }
+    if (promo.max_uses && promo.used_count >= promo.max_uses) {
+      return res.status(409).json({ error: 'Promo code usage limit reached' });
+    }
+
+    res.json({ valid: true, promo });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Validation failed' });
+  }
+});
+
+// ===========================================================================
+// REFERRALS (Phase 3)
+// ===========================================================================
+app.post('/api/referrals', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const { referrerCustomerId, referredCustomerId, rewardType, rewardValue } = req.body;
+    if (!referrerCustomerId || !referredCustomerId || !rewardValue) {
+      return res.status(400).json({ error: 'referrerCustomerId, referredCustomerId, rewardValue required' });
+    }
+    const result = await pool.query(`
+      INSERT INTO referrals (tenant_id, referrer_customer_id, referred_customer_id, reward_type, reward_value)
+      VALUES ($1, $2, $3, $4, $5)
+      RETURNING *
+    `, [req.tenant.id, referrerCustomerId, referredCustomerId, rewardType || 'credit', rewardValue]);
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to create referral' });
+  }
+});
+
+app.get('/api/referrals', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT r.*, rc.username AS referrer_name, rd.username AS referred_name
+      FROM referrals r
+      LEFT JOIN customers rc ON r.referrer_customer_id = rc.id
+      LEFT JOIN customers rd ON r.referred_customer_id = rd.id
+      WHERE r.tenant_id = $1
+      ORDER BY r.created_at DESC
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch referrals' });
+  }
+});
+
+// ===========================================================================
+// NETWORK ALERTS (Phase 3)
+// ===========================================================================
+app.get('/api/network/alerts', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const { acknowledged, deviceId, limit = 50 } = req.query;
+    let query = `
+      SELECT na.*, d.name AS device_name
+      FROM network_alerts na
+      LEFT JOIN mikrotik_devices d ON na.device_id = d.id
+      WHERE na.tenant_id = $1
+    `;
+    const params = [req.tenant.id];
+    let idx = 2;
+    if (acknowledged !== undefined) { query += ` AND na.is_acknowledged = $${idx++}`; params.push(acknowledged === 'true'); }
+    if (deviceId) { query += ` AND na.device_id = $${idx++}`; params.push(deviceId); }
+    query += ` ORDER BY na.created_at DESC LIMIT $${idx++}`;
+    params.push(parseInt(limit, 10));
+    const result = await pool.query(query, params);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch alerts' });
+  }
+});
+
+app.post('/api/network/alerts', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const { deviceId, alertType, severity, message } = req.body;
+    if (!alertType || !message) {
+      return res.status(400).json({ error: 'alertType and message required' });
+    }
+    const result = await pool.query(`
+      INSERT INTO network_alerts (tenant_id, device_id, alert_type, severity, message)
+      VALUES ($1, $2, $3, $4, $5)
+      RETURNING *
+    `, [req.tenant.id, deviceId, alertType, severity || 'medium', message]);
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to create alert' });
+  }
+});
+
+app.patch('/api/network/alerts/:id/acknowledge', authenticateToken, requireRole('admin', 'operator', 'support'), async (req, res) => {
+  try {
+    const result = await pool.query(`
+      UPDATE network_alerts
+      SET is_acknowledged = true, acknowledged_by = $1, acknowledged_at = NOW()
+      WHERE id = $2 AND tenant_id = $3
+      RETURNING *
+    `, [req.user.id, req.params.id, req.tenant.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Alert not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to acknowledge alert' });
+  }
+});
+
+// ===========================================================================
+// BANDWIDTH SNAPSHOTS (Phase 3)
+// ===========================================================================
+app.post('/api/bandwidth/snapshot', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const { deviceId, customerId, inputBytes, outputBytes, inputPackets, outputPackets, recordedAt } = req.body;
+    if (!deviceId) return res.status(400).json({ error: 'deviceId required' });
+    const result = await pool.query(`
+      INSERT INTO bandwidth_snapshots (tenant_id, device_id, customer_id, input_bytes, output_bytes, input_packets, output_packets, recorded_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      RETURNING *
+    `, [req.tenant.id, deviceId, customerId, inputBytes || 0, outputBytes || 0, inputPackets || 0, outputPackets || 0, recordedAt || new Date()]);
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to save snapshot' });
+  }
+});
+
+app.get('/api/bandwidth/snapshots', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const { deviceId, customerId, startDate, endDate, limit = 100 } = req.query;
+    let query = `
+      SELECT * FROM bandwidth_snapshots
+      WHERE tenant_id = $1
+    `;
+    const params = [req.tenant.id];
+    let idx = 2;
+    if (deviceId) { query += ` AND device_id = $${idx++}`; params.push(deviceId); }
+    if (customerId) { query += ` AND customer_id = $${idx++}`; params.push(customerId); }
+    if (startDate) { query += ` AND recorded_at >= $${idx++}`; params.push(startDate); }
+    if (endDate) { query += ` AND recorded_at <= $${idx++}`; params.push(endDate); }
+    query += ` ORDER BY recorded_at DESC LIMIT $${idx++}`;
+    params.push(parseInt(limit, 10));
+    const result = await pool.query(query, params);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch snapshots' });
+  }
+});
+
+// ===========================================================================
+// COA / DISCONNECT CUSTOMER
+// ===========================================================================
+app.post('/api/customers/:id/disconnect', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const customerId = req.params.id;
+
+    // Find active session (tenant-scoped via the customer row)
+    const sessionResult = await pool.query(`
+      SELECT s.session_id, s.calling_station_id, s.framed_ip_address,
+             d.ip_address AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
+             c.username AS username
+      FROM sessions s
+      JOIN mikrotik_devices d ON s.device_id = d.id
+      JOIN customers c ON s.customer_id = c.id
+      WHERE s.customer_id = $1 AND c.tenant_id = $2 AND s.is_active = true
+    `, [customerId, req.tenant.id]);
+
+    if (sessionResult.rows.length === 0) {
+      return res.status(404).json({ error: 'No active session found' });
+    }
+
+    const session = sessionResult.rows[0];
+    const success = await sendDisconnectRequest(session);
+
+    // Record CoA request
+    await pool.query(`
+      INSERT INTO coa_requests (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
+      VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
+    `, [customerId, session.device_id, session.session_id, success, success ? null : 'Failed to send', req.tenant.id]);
+
+    // Mark session inactive
+    await pool.query('UPDATE sessions SET is_active = false, stop_time = NOW() WHERE session_id = $1', [session.session_id]);
+
+    res.json({ success, message: success ? 'Disconnect sent' : 'Disconnect failed' });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Disconnect failed' });
+  }
+});
+
+app.post('/api/customers/:id/coa', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const { rate_limit } = req.body; // e.g. "5120k/1024k"
+    const customerId = req.params.id;
+
+    const sessionResult = await pool.query(`
+      SELECT s.session_id, s.calling_station_id, d.ip_address AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
+             c.username AS username
+      FROM sessions s
+      JOIN mikrotik_devices d ON s.device_id = d.id
+      JOIN customers c ON s.customer_id = c.id
+      WHERE s.customer_id = $1 AND c.tenant_id = $2 AND s.is_active = true
+    `, [customerId, req.tenant.id]);
+
+    if (sessionResult.rows.length === 0) {
+      return res.status(404).json({ error: 'No active session found' });
+    }
+
+    const session = sessionResult.rows[0];
+    const success = await sendCoARequest(session, rate_limit);
+
+    await pool.query(`
+      INSERT INTO coa_requests (customer_id, device_id, session_id, coa_type, attribute_changed, success, tenant_id)
+      VALUES ($1, $2, $3, 'CoA-Request', $4, $5, $6)
+    `, [customerId, session.device_id, session.session_id, 'Mikrotik-Rate-Limit', success, req.tenant.id]);
+
+    res.json({ success, message: success ? 'CoA sent' : 'CoA failed' });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'CoA failed' });
+  }
+});
+
+// ===========================================================================
+// DASHBOARD STATS
+// ===========================================================================
+app.get('/api/stats', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const [
+      customerCount,
+      activeSessionCount,
+      totalRevenue,
+      unpaidInvoices
+    ] = await Promise.all([
+      pool.query('SELECT COUNT(*) FROM customers WHERE tenant_id = $1', [req.tenant.id]),
+      pool.query("SELECT COUNT(*) FROM sessions WHERE is_active = true AND tenant_id = $1", [req.tenant.id]),
+      pool.query("SELECT COALESCE(SUM(amount), 0) FROM invoices WHERE status = 'paid' AND tenant_id = $1", [req.tenant.id]),
+      pool.query("SELECT COUNT(*) FROM invoices WHERE status = 'unpaid' AND tenant_id = $1", [req.tenant.id])
+    ]);
+
+    res.json({
+      totalCustomers: parseInt(customerCount.rows[0].count, 10),
+      activeSessions: parseInt(activeSessionCount.rows[0].count, 10),
+      totalRevenue: parseFloat(totalRevenue.rows[0].sum || 0),
+      unpaidInvoices: parseInt(unpaidInvoices.rows[0].count, 10)
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch stats' });
+  }
+});
+
+// ===========================================================================
+// DEVICE HEALTH & SETUP SCRIPT
+// ===========================================================================
+app.get('/api/devices/:id/health', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM mikrotik_devices WHERE id = $1 AND tenant_id = $2', [req.params.id, req.tenant.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Device not found' });
+    const device = result.rows[0];
+
+    // Liveness is driven by RADIUS traffic: every auth/acct packet updates
+    // last_seen. A router can be unreachable by ping (NAT/CGNAT) and still
+    // be perfectly healthy — so ping status alone never means "broken".
+    const RADIUS_FRESH_SECONDS = Math.max(300, ACCT_INTERIM_INTERVAL * 5);
+    const now = Date.now();
+    const lastSeen = device.last_seen ? new Date(device.last_seen).getTime() : null;
+    const secondsSinceSeen = lastSeen ? Math.round((now - lastSeen) / 1000) : null;
+    const radiusFresh = secondsSinceSeen !== null && secondsSinceSeen <= RADIUS_FRESH_SECONDS;
+
+    const activeSessions = await pool.query(
+      'SELECT COUNT(*) AS n FROM sessions WHERE device_id = $1 AND is_active = true',
+      [device.id]
+    );
+
+    const issues = [];
+    let recommendation = null;
+
+    if (lastSeen === null) {
+      issues.push('This router has NEVER sent RADIUS traffic to the server.');
+      recommendation = device.wg_enabled
+        ? 'WireGuard tunnel mode: verify the wg-billing interface is up on the router (/interface wireguard print), the server peer was added to your WireGuard server, and `/ping ' + (wireguardService.getConfig().serverTunnelIp) + '` works from the router.'
+        : 'Run the generated setup script on the router, then check: the RADIUS entry points at this server (' + (process.env.SERVER_IP || 'SERVER_IP env') + '), the shared secret matches, and UDP ' + RADIUS_AUTH_PORT + '/' + RADIUS_ACCT_PORT + '/' + COA_PORT + ' is allowed between router and server.';
+    } else if (!radiusFresh) {
+      const mins = Math.round(secondsSinceSeen / 60);
+      issues.push(`No RADIUS traffic for ${mins} minute(s) (last seen ${device.last_seen.toISOString()}).`);
+      recommendation = device.wg_enabled
+        ? 'Tunnel router: check WireGuard handshake on the router (/interface wireguard peers print — "latest handshake" should be < 2 min old) and that persistent-keepalive=25s is set. Then check the router is powered and its uplink is alive.'
+        : 'Check the router is powered on, its internet uplink works, and nothing between router and server blocks UDP ' + RADIUS_AUTH_PORT + '/' + RADIUS_ACCT_PORT + '. If the router is behind NAT/CGNAT, onboard it with a WireGuard tunnel instead.';
+    }
+
+    if (device.status === 'offline' && radiusFresh) {
+      issues.push('Health monitor marked the device offline (ping failed) but RADIUS traffic is current.');
+      recommendation = 'Ping failing while RADIUS works is normal for NAT/CGNAT routers or routers blocking ICMP — trust the RADIUS signal; no action needed.';
+    }
+
+    if (device.api_enabled && device.status === 'offline' && !device.api_username) {
+      issues.push('API monitoring is enabled but no API credentials are set.');
+    }
+
+    res.json({
+      device: sanitizeDevice(device),
+      diagnostics: {
+        status: radiusFresh ? 'online' : (device.status || 'unknown'),
+        radiusTrafficFresh: radiusFresh,
+        lastSeen: device.last_seen,
+        secondsSinceSeen,
+        activeSessions: parseInt(activeSessions.rows[0].n, 10),
+        wireguard: {
+          enabled: Boolean(device.wg_enabled),
+          tunnelIp: device.wg_tunnel_ip,
+          onboarded: Boolean(device.wg_public_key && device.wg_tunnel_ip)
+        },
+        issues,
+        recommendation
+      }
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch device health' });
+  }
+});
+
+app.post('/api/devices/:id/ping', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const deviceResult = await pool.query('SELECT * FROM mikrotik_devices WHERE id = $1 AND tenant_id = $2', [req.params.id, req.tenant.id]);
+    if (deviceResult.rows.length === 0) return res.status(404).json({ error: 'Device not found' });
+
+    const device = deviceResult.rows[0];
+    const ip = String(device.ip_address);
+    const { execFile } = require('child_process');
+    const isWin = process.platform === 'win32';
+    const args = isWin ? ['-n', '1', '-w', '2000', ip] : ['-c', '1', '-W', '2', ip];
+
+    const reachable = await new Promise((resolve) => {
+      execFile('ping', args, { timeout: 5000, windowsHide: true }, (err) => {
+        resolve(!err);
+      });
+    });
+
+    await pool.query(
+      'UPDATE mikrotik_devices SET status = $1, last_seen = NOW(), updated_at = NOW() WHERE id = $2',
+      [reachable ? 'online' : 'offline', req.params.id]
+    );
+
+    res.json({ reachable, status: reachable ? 'online' : 'offline' });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Ping failed' });
+  }
+});
+
+app.get('/api/devices/:id/setup-script', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const deviceResult = await pool.query('SELECT * FROM mikrotik_devices WHERE id = $1 AND tenant_id = $2', [req.params.id, req.tenant.id]);
+    if (deviceResult.rows.length === 0) return res.status(404).json({ error: 'Device not found' });
+
+    const device = deviceResult.rows[0];
+    const wgCfg = wireguardService.getConfig();
+    const script = buildDeviceSetupScript(device, wgCfg);
+    const mode = (device.wg_enabled && device.wg_public_key && device.wg_tunnel_ip && wgCfg.serverPublicKey && wgCfg.endpointHost)
+      ? 'wireguard-tunnel' : 'direct';
+
+    res.json({ script, mode });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to generate setup script' });
+  }
+});
+
+// ===========================================================================
+// EXPIRY CRON (manual trigger)
+// ===========================================================================
+app.post('/api/expiry-cron', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const { execFileSync } = require('child_process');
+    const scriptPath = require('path').join(__dirname, 'scripts', 'expiry-cron.js');
+    execFileSync('node', [scriptPath], { stdio: 'pipe', timeout: 30000, encoding: 'utf8' });
+    res.json({ success: true, message: 'Expiry cron executed' });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Expiry cron failed: ' + err.message });
+  }
+});
+
+// ===========================================================================
+// EXPIRING SOON CUSTOMERS
+// ===========================================================================
+app.get('/api/expiring-soon', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const days = parseInt(req.query.days, 10) || 7;
+    const result = await pool.query(`
+      SELECT c.id, c.username, c.email, c.phone, c.status, c.expiry_date, c.grace_period_days,
+             p.name AS plan_name
+      FROM customers c
+      LEFT JOIN plans p ON c.plan_id = p.id
+      WHERE c.status = 'active'
+        AND c.tenant_id = $2
+        AND c.expiry_date IS NOT NULL
+        AND c.expiry_date <= NOW() + ($1 || ' days')::interval
+      ORDER BY c.expiry_date ASC
+    `, [days, req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch expiring customers' });
+  }
+});
+
+// ===========================================================================
+// RADIUS HELPERS
+// ===========================================================================
+
+function buildRateLimitAttribute(downloadKbps, uploadKbps) {
+  // MikroTik rate-limit format: "download/upload" e.g. "5120k/1024k"
+  return `${downloadKbps}k/${uploadKbps}k`;
+}
+
+/**
+ * Decode a RADIUS packet using the sending router's per-device secret
+ * (matched on the UDP source IP, which cannot be spoofed like the
+ * NAS-IP-Address attribute), falling back to the global secret.
+ * The source IP matches either the device's registered address or its
+ * WireGuard tunnel IP (tunneled routers appear with their tunnel source).
+ * Returns { packet, secret, deviceId }; throws if no known secret decodes it.
+ */
+async function decodeWithDeviceSecret(msg, rinfo) {
+  const candidates = [];
+  let deviceId = null;
+  try {
+    const deviceResult = await pool.query(
+      'SELECT id, secret FROM mikrotik_devices WHERE (ip_address = $1 OR wg_tunnel_ip = $1) AND is_active = true LIMIT 1',
+      [rinfo.address]
+    );
+    if (deviceResult.rows.length > 0) {
+      deviceId = deviceResult.rows[0].id;
+      if (deviceResult.rows[0].secret) candidates.push(deviceResult.rows[0].secret);
+    }
+  } catch (_) {}
+  if (!candidates.includes(RADIUS_SECRET)) candidates.push(RADIUS_SECRET);
+
+  let lastErr = null;
+  for (const secret of candidates) {
+    try {
+      return { packet: radius.decode({ packet: msg, secret }), secret, deviceId };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('Unable to decode RADIUS packet');
+}
+
+/**
+ * Throttled liveness update: RADIUS traffic IS proof the router is alive
+ * (even when it is unreachable by ping behind NAT/CGNAT). At most one
+ * write per device per minute.
+ */
+const deviceSeenThrottle = new Map();
+async function markDeviceSeen(deviceId) {
+  if (!deviceId) return;
+  const now = Date.now();
+  if (now - (deviceSeenThrottle.get(deviceId) || 0) < 60000) return;
+  deviceSeenThrottle.set(deviceId, now);
+  try {
+    await pool.query(
+      "UPDATE mikrotik_devices SET status = 'online', last_seen = NOW(), updated_at = NOW() WHERE id = $1",
+      [deviceId]
+    );
+  } catch (_) {}
+}
+
+/**
+ * The instant a customer loses connectivity: expiry_date + grace_period_days.
+ * Shared by RADIUS auth and the expiry cron so both sides agree.
+ * Returns null when no expiry is set.
+ */
+function graceDeadline(customer) {
+  if (!customer.expiry_date) return null;
+  const graceDays = parseInt(customer.grace_period_days, 10) || 0;
+  return new Date(new Date(customer.expiry_date).getTime() + graceDays * 86400000);
+}
+
+// ---------------------------------------------------------------------------
+// RADIUS Authentication Server (UDP 1812)
+// ---------------------------------------------------------------------------
+const authServer = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+
+authServer.on('error', (err) => {
+  console.error(`❌ RADIUS Auth server error: ${err.stack}`);
+  authServer.close();
+});
+
+authServer.on('message', async (msg, rinfo) => {
+  try {
+    const { packet, secret, deviceId } = await decodeWithDeviceSecret(msg, rinfo);
+    markDeviceSeen(deviceId);
+    const attrs = packet.attributes || {};
+    const username = attrs['User-Name'];
+    const password = attrs['User-Password'];
+    const callingStationId = attrs['Calling-Station-Id']; // MAC
+
+    console.log(`[RADIUS AUTH] ${username} from ${rinfo.address}:${rinfo.port}`);
+
+    const customerResult = await pool.query(
+      "SELECT * FROM customers WHERE username = $1 AND status = 'active'",
+      [username]
+    );
+
+    let responseCode = 'Access-Reject';
+    let replyAttrs = [];
+
+    if (customerResult.rows.length > 0) {
+      const customer = customerResult.rows[0];
+
+      // Expiry check INCLUDING the grace period: access is cut only at
+      // expiry_date + grace_period_days (same deadline the cron enforces).
+      const deadline = graceDeadline(customer);
+      const withinGrace = !deadline || deadline.getTime() > Date.now();
+
+      // Verify password (PAP)
+      const passwordValid = password ? await bcrypt.compare(password, customer.password_hash) : false;
+
+      // For MAC auth (hotspot MAC authentication), User-Password may be empty
+      const macValid = callingStationId && customer.mac_address &&
+        callingStationId.toLowerCase() === customer.mac_address.toLowerCase();
+
+      if (!withinGrace) {
+        console.log(`[RADIUS AUTH] ${username} rejected: past expiry + grace period`);
+      } else if (passwordValid || macValid) {
+        // Enforce the concurrent-session limit
+        const activeSessions = await pool.query(
+          'SELECT COUNT(*) AS n FROM sessions WHERE customer_id = $1 AND is_active = true',
+          [customer.id]
+        );
+        const maxSessions = parseInt(customer.simultaneous_sessions, 10) || 1;
+        if (parseInt(activeSessions.rows[0].n, 10) < maxSessions) {
+          responseCode = 'Access-Accept';
+
+          // Plan-driven MikroTik attributes (one VSA, multiple attributes)
+          const mikrotikAttrs = [];
+          if (customer.plan_id) {
+            const planResult = await pool.query('SELECT * FROM plans WHERE id = $1', [customer.plan_id]);
+            if (planResult.rows.length > 0) {
+              const plan = planResult.rows[0];
+              if (plan.speed_download_kbps && plan.speed_upload_kbps) {
+                mikrotikAttrs.push(['Mikrotik-Rate-Limit', buildRateLimitAttribute(plan.speed_download_kbps, plan.speed_upload_kbps)]);
+              }
+              if (plan.data_limit_mb) {
+                // Mikrotik-Total-Limit is 32-bit bytes; the overflow word count
+                // goes into Mikrotik-Total-Limit-Gigawords
+                const totalBytes = Number(plan.data_limit_mb) * 1048576;
+                const gigawords = Math.floor(totalBytes / 4294967296);
+                const limit = totalBytes - gigawords * 4294967296;
+                mikrotikAttrs.push(['Mikrotik-Total-Limit', limit]);
+                if (gigawords > 0) {
+                  mikrotikAttrs.push(['Mikrotik-Total-Limit-Gigawords', gigawords]);
+                }
+              }
+            }
+          }
+          if (mikrotikAttrs.length > 0) {
+            replyAttrs.push(['Vendor-Specific', 'Mikrotik', mikrotikAttrs]);
+          }
+
+          // Defence in depth for the expiry loop: even if the cron or the
+          // Disconnect-Request fails, the router itself terminates the
+          // session when Session-Timeout expires.
+          if (deadline) {
+            const secs = Math.floor((deadline.getTime() - Date.now()) / 1000);
+            if (secs >= 60) replyAttrs.push(['Session-Timeout', secs]);
+          }
+
+          // Keep session counters fresh: ask the router for periodic
+          // Interim-Updates (also what makes stale-session detection work)
+          replyAttrs.push(['Acct-Interim-Interval', ACCT_INTERIM_INTERVAL]);
+
+          // NOTE: the session row is created by the Accounting-Start packet,
+          // which carries the real Acct-Session-Id from the router. Creating
+          // one here (with a random id) could never be matched by accounting.
+        } else {
+          console.log(`[RADIUS AUTH] ${username} rejected: session limit (${maxSessions}) reached`);
+        }
+      }
+    }
+
+    // encode_response derives the Response Authenticator from the request
+    // packet — a plain encode() would produce a reply the NAS must discard.
+    const response = radius.encode_response({
+      code: responseCode,
+      packet,
+      attributes: replyAttrs,
+      secret
+    });
+
+    authServer.send(response, 0, response.length, rinfo.port, rinfo.address, (err) => {
+      if (err) console.error('❌ Failed to send RADIUS auth response:', err.message);
+    });
+  } catch (err) {
+    console.error('❌ RADIUS auth handler error:', err.message);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// RADIUS Accounting Server (UDP 1813)
+// ---------------------------------------------------------------------------
+const acctServer = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+
+acctServer.on('error', (err) => {
+  console.error(`❌ RADIUS Acct server error: ${err.stack}`);
+  acctServer.close();
+});
+
+acctServer.on('message', async (msg, rinfo) => {
+  try {
+    const { packet, secret, deviceId: decodedDeviceId } = await decodeWithDeviceSecret(msg, rinfo);
+    markDeviceSeen(decodedDeviceId);
+    const attrs = packet.attributes || {};
+    const username = attrs['User-Name'];
+    const acctStatusType = attrs['Acct-Status-Type'];
+    const acctSessionId = attrs['Acct-Session-Id'];
+    const acctInputOctets = parseInt(attrs['Acct-Input-Octets'] || 0, 10);
+    const acctOutputOctets = parseInt(attrs['Acct-Output-Octets'] || 0, 10);
+    const acctInputPackets = parseInt(attrs['Acct-Input-Packets'] || 0, 10);
+    const acctOutputPackets = parseInt(attrs['Acct-Output-Packets'] || 0, 10);
+    const acctSessionTime = parseInt(attrs['Acct-Session-Time'] || 0, 10);
+    const acctTerminateCause = attrs['Acct-Terminate-Cause'];
+    const nasIp = attrs['NAS-IP-Address'];
+    const nasPort = attrs['NAS-Port'];
+    const callingStationId = attrs['Calling-Station-Id'];
+    const framedIp = attrs['Framed-IP-Address'];
+
+    console.log(`[RADIUS ACCT] ${username} status=${acctStatusType} session=${acctSessionId}`);
+
+    // Resolve the sending NAS to a registered device (and its tenant).
+    // The UDP source address is authoritative (LAN/WAN IP or WireGuard
+    // tunnel IP); NAS-IP-Address is only a hint.
+    const deviceResult = await pool.query(
+      `SELECT id, tenant_id FROM mikrotik_devices
+       WHERE ip_address = $1 OR wg_tunnel_ip = $1 OR ip_address = $2 OR wg_tunnel_ip = $2
+       LIMIT 1`,
+      [rinfo.address, nasIp || rinfo.address]
+    );
+    const device = deviceResult.rows[0] || null;
+    const deviceId = device ? device.id : decodedDeviceId;
+    const tenantId = device ? device.tenant_id : null;
+
+    // Store raw accounting record
+    await pool.query(`
+      INSERT INTO accounting_records
+        (session_id, username, tenant_id, acct_status_type, acct_input_octets, acct_output_octets,
+         acct_input_packets, acct_output_packets, acct_session_time, acct_terminate_cause,
+         nas_ip_address, nas_port, calling_station_id, framed_ip_address, raw_attributes)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+    `, [acctSessionId, username, tenantId, acctStatusType, acctInputOctets, acctOutputOctets,
+        acctInputPackets, acctOutputPackets, acctSessionTime, acctTerminateCause,
+        nasIp, nasPort, callingStationId, framedIp, JSON.stringify(attrs)]);
+
+    // Router (re)boot / shutdown: every "active" session on this NAS is
+    // gone. Without this, crashed or rebooted routers leave zombie sessions
+    // that block re-auth (session limit) and confuse disconnects.
+    if (acctStatusType === 'Accounting-On' || acctStatusType === 'Accounting-Off') {
+      if (deviceId) {
+        const closed = await pool.query(`
+          UPDATE sessions
+          SET is_active = false, stop_time = NOW(), terminate_cause = $1, updated_at = NOW()
+          WHERE device_id = $2 AND is_active = true
+        `, [acctStatusType === 'Accounting-On' ? 'NAS-Reboot' : 'NAS-Shutdown', deviceId]);
+        if (closed.rowCount > 0) {
+          console.log(`[RADIUS ACCT] ${acctStatusType} from ${rinfo.address}: closed ${closed.rowCount} orphaned session(s)`);
+        }
+      } else {
+        console.log(`[RADIUS ACCT] ${acctStatusType} from unregistered NAS ${rinfo.address}`);
+      }
+    }
+
+    // Sessions are keyed by the router's Acct-Session-Id (the same id the
+    // disconnect/CoA endpoints and the expiry cron use).
+    if (acctSessionId) {
+      const customerResult = await pool.query('SELECT id FROM customers WHERE username = $1', [username]);
+      const customerId = customerResult.rows.length > 0 ? customerResult.rows[0].id : null;
+
+      if (acctStatusType === 'Start' || acctStatusType === 'Interim-Update') {
+        // Upsert: an Interim-Update can arrive after a restart with no Start
+        const updated = await pool.query(`
+          UPDATE sessions
+          SET input_octets = $1, output_octets = $2,
+              input_packets = $3, output_packets = $4,
+              framed_ip_address = COALESCE($5, framed_ip_address),
+              is_active = true, stop_time = NULL,
+              updated_at = NOW()
+          WHERE session_id = $6 AND is_active = true
+        `, [acctInputOctets, acctOutputOctets, acctInputPackets, acctOutputPackets, framedIp || null, acctSessionId]);
+
+        if (updated.rowCount === 0 && acctStatusType === 'Start' && customerId) {
+          await pool.query(`
+            INSERT INTO sessions (customer_id, device_id, tenant_id, session_id, calling_station_id,
+                                  framed_ip_address, nas_ip_address, nas_port,
+                                  input_octets, output_octets, input_packets, output_packets, is_active)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, true)
+          `, [customerId, deviceId, tenantId, acctSessionId, callingStationId,
+              framedIp || null, nasIp, nasPort,
+              acctInputOctets, acctOutputOctets, acctInputPackets, acctOutputPackets]);
+        }
+      } else if (acctStatusType === 'Stop') {
+        const stopped = await pool.query(`
+          UPDATE sessions
+          SET is_active = false, stop_time = NOW(),
+              input_octets = $1, output_octets = $2,
+              input_packets = $3, output_packets = $4,
+              terminate_cause = $5, updated_at = NOW()
+          WHERE session_id = $6 AND is_active = true
+        `, [acctInputOctets, acctOutputOctets, acctInputPackets, acctOutputPackets, acctTerminateCause, acctSessionId]);
+
+        if (stopped.rowCount === 0 && customerId) {
+          // Stop without a Start (e.g. server was down during Start) — record it closed
+          await pool.query(`
+            INSERT INTO sessions (customer_id, device_id, tenant_id, session_id, calling_station_id,
+                                  framed_ip_address, nas_ip_address, nas_port,
+                                  input_octets, output_octets, terminate_cause, is_active, stop_time)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, false, NOW())
+          `, [customerId, deviceId, tenantId, acctSessionId, callingStationId,
+              framedIp || null, nasIp, nasPort, acctInputOctets, acctOutputOctets, acctTerminateCause]);
+        }
+      }
+    }
+
+    // Send Accounting-Response
+    const response = radius.encode_response({
+      packet,
+      code: 'Accounting-Response',
+      secret
+    });
+
+    acctServer.send(response, 0, response.length, rinfo.port, rinfo.address, (err) => {
+      if (err) console.error('❌ Failed to send RADIUS acct response:', err.message);
+    });
+  } catch (err) {
+    console.error('❌ RADIUS acct handler error:', err.message);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// CoA / Disconnect (UDP 3799)
+// ---------------------------------------------------------------------------
+// The CoA/Disconnect socket is owned by lib/radius-client.js: RouterOS only
+// accepts CoA/DM packets whose SOURCE port is 3799, so requests are sent
+// from — and replies received on — one shared socket bound to COA_PORT
+// (see initCoaSocket / closeCoaSocket below).
+
+/**
+ * Start servers
+ */
+// ---------------------------------------------------------------------------
+async function start() {
+  try {
+    // Test DB connection
+    await pool.query('SELECT 1');
+    console.log('✅ Database connected');
+
+    // UDP servers
+    authServer.bind(RADIUS_AUTH_PORT, () => {
+      console.log(`🔐 RADIUS Auth listening on UDP ${RADIUS_AUTH_PORT}`);
+    });
+
+    acctServer.bind(RADIUS_ACCT_PORT, () => {
+      console.log(`📊 RADIUS Acct listening on UDP ${RADIUS_ACCT_PORT}`);
+    });
+
+    // Binds UDP 3799 as the CoA/Disconnect source+reply socket
+    await initCoaSocket();
+
+    // HTTP server
+    httpServer = app.listen(PORT, () => {
+      console.log(`🚀 HTTP API listening on http://localhost:${PORT}`);
+    });
+  } catch (err) {
+    console.error('❌ Failed to start:', err.message);
+    process.exit(1);
+  }
+}
+
+let httpServer = null;
+
+start();
+
+// Graceful shutdown
+async function shutdown() {
+  console.log('Shutting down...');
+  authServer.close();
+  acctServer.close();
+  closeCoaSocket();
+  if (httpServer) httpServer.close();
+  try {
+    await pool.end();
+  } catch (_) {}
+  process.exit(0);
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+
+module.exports = { app, pool };

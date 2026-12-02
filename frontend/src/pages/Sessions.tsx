@@ -1,0 +1,152 @@
+import { useState, useEffect } from 'react';
+import { listSessions, disconnectCustomer, coaCustomer } from '@/lib/api';
+import { type Session } from '@/lib/types';
+import { RefreshCw, Power, BarChart2 } from 'lucide-react';
+
+export default function Sessions() {
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [activeOnly, setActiveOnly] = useState(true);
+
+  useEffect(() => {
+    loadSessions();
+  }, [activeOnly]);
+
+  const loadSessions = async () => {
+    try {
+      const res = await listSessions({ active: activeOnly ? 'true' : undefined });
+      setSessions(res.data);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDisconnect = async (id: string) => {
+    if (!confirm('Disconnect this session?')) return;
+    try {
+      await disconnectCustomer(id);
+      loadSessions();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to disconnect');
+    }
+  };
+
+  const handleCoA = async (id: string, rateLimit: string) => {
+    try {
+      await coaCustomer(id, rateLimit);
+      loadSessions();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'CoA failed');
+    }
+  };
+
+  const totalInput = sessions.reduce((sum, s) => sum + s.input_octets, 0);
+  const totalOutput = sessions.reduce((sum, s) => sum + s.output_octets, 0);
+
+  const formatBytes = (bytes: number) => {
+    if (bytes === 0) return '0 B';
+    const k = 1024;
+    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-bold text-gray-900">Active Sessions</h2>
+          <p className="text-gray-600">Monitor connected subscribers</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <label className="text-sm font-medium text-gray-600 flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={activeOnly}
+              onChange={(e) => setActiveOnly(e.target.checked)}
+              className="rounded bg-gray-100 border-gray-300 text-blue-600 focus:ring-0"
+            />
+            Active sessions only
+          </label>
+          <button
+            onClick={loadSessions}
+            className="bg-white text-gray-700 px-4 py-2 rounded-lg font-medium border border-gray-300 hover:bg-gray-50 flex items-center gap-2"
+          >
+            <RefreshCw className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="bg-white p-6 rounded-xl shadow border border-gray-200">
+          <p className="text-sm font-medium text-gray-600">Total Sessions</p>
+          <p className="text-2xl font-bold text-gray-900">{sessions.length}</p>
+        </div>
+        <div className="bg-white p-6 rounded-xl shadow border border-gray-200">
+          <p className="text-sm font-medium text-gray-600">Upload</p>
+          <p className="text-2xl font-bold text-gray-900">{formatBytes(totalOutput)}</p>
+        </div>
+        <div className="bg-white p-6 rounded-xl shadow border border-gray-200">
+          <p className="text-sm font-medium text-gray-600">Download</p>
+          <p className="text-2xl font-bold text-gray-900">{formatBytes(totalInput)}</p>
+        </div>
+      </div>
+
+      <div className="bg-white rounded-xl shadow border border-gray-200 overflow-hidden">
+        <table className="w-full text-left">
+          <thead className="bg-gray-50">
+            <tr>
+              <th className="px-6 py-3 font-medium text-gray-600 text-sm">Customer</th>
+              <th className="px-6 py-3 font-medium text-gray-600 text-sm">Device</th>
+              <th className="px-6 py-3 font-medium text-gray-600 text-sm">IP Address</th>
+              <th className="px-6 py-3 font-medium text-gray-600 text-sm">Upload</th>
+              <th className="px-6 py-3 font-medium text-gray-600 text-sm">Download</th>
+              <th className="px-6 py-3 font-medium text-gray-600 text-sm">Started</th>
+              <th className="px-6 py-3 font-medium text-gray-600 text-sm">Actions</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-gray-200">
+            {loading ? (
+              <tr>
+                <td colSpan={7} className="py-8 text-center text-gray-500">Loading...</td>
+              </tr>
+            ) : sessions.length === 0 ? (
+              <tr>
+                <td colSpan={7} className="py-8 text-center text-gray-500">No active sessions</td>
+              </tr>
+            ) : (
+              sessions.map((s) => (
+                <tr key={s.id} className="hover:bg-gray-50">
+                  <td className="px-6 py-4 font-medium text-gray-900">{s.customer_name}</td>
+                  <td className="px-6 py-4 text-gray-600">{s.device_name}</td>
+                  <td className="px-6 py-4 text-gray-600 font-mono">{s.framed_ip_address || '—'}</td>
+                  <td className="px-6 py-4 text-gray-600">{formatBytes(s.output_octets)}</td>
+                  <td className="px-6 py-4 text-gray-600">{formatBytes(s.input_octets)}</td>
+                  <td className="px-6 py-4 text-gray-600 text-sm">
+                    {new Date(s.start_time).toLocaleString()}
+                  </td>
+                  <td className="px-6 py-4 flex gap-2">
+                    <button
+                      onClick={() => handleDisconnect(s.id)}
+                      className="px-3 py-1 text-xs rounded bg-red-50 text-red-600 hover:bg-red-100"
+                    >
+                      <Power className="h-3 w-3" /> Kick
+                    </button>
+                    <button
+                      onClick={() => handleCoA(s.id, '1024k/512k')}
+                      className="px-3 py-1 text-xs rounded bg-blue-50 text-blue-600 hover:bg-blue-100"
+                    >
+                      <BarChart2 className="h-3 w-3" /> CoA
+                    </button>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

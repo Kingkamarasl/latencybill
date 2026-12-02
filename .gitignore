@@ -1,0 +1,13 @@
+node_modules/
+.env
+npm-debug.log*
+.DS_Thumbs
+Thumbs.db
+*.log
+coverage/
+.qwen/
+dist/
+frontend/dist/
+*.backup
+*.rsc
+wg-keys/

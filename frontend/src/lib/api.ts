@@ -1,0 +1,182 @@
+import axios, { AxiosError } from 'axios';
+import {
+  type User, type Customer, type Plan, type Device, type Session,
+  type Invoice, type Payment, type Voucher, type Reseller, type Stats,
+  type SupportTicket, type NetworkAlert, type BandwidthSnapshot,
+  type DeviceHealth, type WireguardOnboarding,
+} from './types';
+
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:3000';
+
+export const api = axios.create({
+  baseURL: API_BASE,
+  headers: { 'Content-Type': 'application/json' },
+});
+
+// Auth token interceptor
+api.interceptors.request.use((config) => {
+  const token = localStorage.getItem('billing_token');
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+  return config;
+});
+
+// Response interceptor for 401
+api.interceptors.response.use(
+  (res) => res,
+  (err: AxiosError) => {
+    if (err.response?.status === 401) {
+      localStorage.removeItem('billing_token');
+      localStorage.removeItem('billing_user');
+      if (window.location.pathname !== '/login') {
+        window.location.href = '/login';
+      }
+    }
+    return Promise.reject(err);
+  }
+);
+
+export const setAuth = (user: User, token: string) => {
+  localStorage.setItem('billing_token', token);
+  localStorage.setItem('billing_user', JSON.stringify(user));
+};
+
+export const getAuth = (): { user: User; token: string } | null => {
+  const token = localStorage.getItem('billing_token');
+  const userStr = localStorage.getItem('billing_user');
+  if (!token || !userStr) return null;
+  return { user: JSON.parse(userStr), token };
+};
+
+export const clearAuth = () => {
+  localStorage.removeItem('billing_token');
+  localStorage.removeItem('billing_user');
+};
+
+// Auth API
+export const authLogin = (username: string, password: string) =>
+  api.post<{ token: string; user: User }>('/api/auth/login', { username, password });
+
+export const authMe = () => api.get<{ user: User }>('/api/auth/me');
+
+// Customers
+export const listCustomers = (params?: { active?: string }) =>
+  api.get<Customer[]>('/api/customers', { params });
+export const getCustomer = (id: string) => api.get<Customer>(`/api/customers/${id}`);
+export const createCustomer = (data: any) => api.post<Customer>('/api/customers', data);
+export const updateCustomer = (id: string, data: any) =>
+  api.patch<Customer>(`/api/customers/${id}`, data);
+export const disconnectCustomer = (id: string) =>
+  api.post(`/api/customers/${id}/disconnect`);
+export const coaCustomer = (id: string, rateLimit: string) =>
+  api.post(`/api/customers/${id}/coa`, { rate_limit: rateLimit });
+export const expiringSoon = (days?: string) =>
+  api.get<Customer[]>('/api/expiring-soon', { params: { days } });
+
+// Plans
+export const listPlans = () => api.get<Plan[]>('/api/plans');
+export const createPlan = (data: any) => api.post<Plan>('/api/plans', data);
+
+// Devices
+export const listDevices = () => api.get<Device[]>('/api/devices');
+export const createDevice = (data: any) => api.post<Device>('/api/devices', data);
+export const updateDevice = (id: string, data: any) => api.patch<Device>(`/api/devices/${id}`, data);
+export const getDeviceHealth = (id: string) => api.get<DeviceHealth>(`/api/devices/${id}/health`);
+export const pingDevice = (id: string) => api.post<{ reachable: boolean; status: string }>(`/api/devices/${id}/ping`);
+export const getSetupScript = (id: string) => api.get<{ script: string; mode: string }>(`/api/devices/${id}/setup-script`);
+export const generateWireguard = (id: string) =>
+  api.post<WireguardOnboarding>(`/api/devices/${id}/wireguard/generate`);
+export const getWireguardPeerConfig = (id: string) =>
+  api.get<{ peerConfig: string }>(`/api/devices/${id}/wireguard/peer-config`);
+
+// Sessions
+export const listSessions = (params?: { active?: string }) =>
+  api.get<Session[]>('/api/sessions', { params });
+
+// Invoices
+export const listInvoices = () => api.get<Invoice[]>('/api/invoices');
+export const downloadInvoicePDF = (id: string) =>
+  api.get(`/api/invoices/${id}/pdf`, { responseType: 'blob' });
+
+// Payments
+export const listPayments = (params?: { customerId?: string; invoiceId?: string }) =>
+  api.get<Payment[]>('/api/payments', { params });
+export const createPayment = (data: any) => api.post('/api/payments/create', data);
+export const manualPayment = (data: any) => api.post('/api/payments/manual', data);
+
+// Webhooks
+export const mockWebhook = (data: any) => api.post('/api/webhooks/mock', data);
+
+// Vouchers
+export const listVouchers = (params?: { status?: string; batchId?: string; planId?: string }) =>
+  api.get<Voucher[]>('/api/vouchers', { params });
+export const generateVouchers = (data: any) => api.post('/api/vouchers/generate', data);
+export const redeemVoucher = (code: string) =>
+  api.post('/api/vouchers/redeem', { code });
+
+// Customer portal
+export const customerMe = () => api.get<Customer>('/api/customer/me');
+export const customerUsage = () => api.get('/api/customer/usage');
+export const customerInvoices = () => api.get<Invoice[]>('/api/customer/invoices');
+
+// Notifications
+export const listNotifications = (params?: { recipientType?: string; channel?: string; limit?: string }) =>
+  api.get('/api/notifications', { params });
+export const sendNotification = (data: any) => api.post('/api/notifications/send', data);
+
+// Reports
+export const reportRevenue = (params?: { startDate?: string; endDate?: string }) =>
+  api.get('/api/reports/revenue', { params });
+export const reportByPlan = () => api.get('/api/reports/by-plan');
+export const reportChurn = () => api.get('/api/reports/churn');
+
+// Resellers
+export const listResellers = () => api.get<Reseller[]>('/api/resellers');
+export const createReseller = (data: any) => api.post<Reseller>('/api/resellers', data);
+export const listCommissions = (id: string) => api.get(`/api/resellers/${id}/commissions`);
+
+// Audit log
+export const listAuditLog = (params?: { actorType?: string; entityType?: string; limit?: string }) =>
+  api.get('/api/audit-log', { params });
+
+// Stats
+export const getStats = () => api.get<Stats>('/api/stats');
+
+// Tenants
+export const listTenants = () => api.get('/api/tenants');
+export const createTenant = (data: any) => api.post('/api/tenants', data);
+
+// Support tickets
+export const listTickets = (params?: { status?: string; customerId?: string; assignedTo?: string; limit?: string; offset?: string }) =>
+  api.get<SupportTicket[]>('/api/support/tickets', { params });
+export const createTicket = (data: any) => api.post<SupportTicket>('/api/support/tickets', data);
+export const getTicket = (id: string) => api.get<SupportTicket>(`/api/support/tickets/${id}`);
+export const addTicketMessage = (id: string, data: any) =>
+  api.post(`/api/support/tickets/${id}/messages`, data);
+export const updateTicket = (id: string, data: any) =>
+  api.patch<SupportTicket>(`/api/support/tickets/${id}`, data);
+export const ticketStats = () => api.get('/api/support/tickets/stats');
+
+// Network alerts
+export const listNetworkAlerts = (params?: { acknowledged?: string; deviceId?: string; limit?: string }) =>
+  api.get<NetworkAlert[]>('/api/network/alerts', { params });
+export const createNetworkAlert = (data: any) => api.post<NetworkAlert>('/api/network/alerts', data);
+export const acknowledgeAlert = (id: string) =>
+  api.patch<NetworkAlert>(`/api/network/alerts/${id}/acknowledge`);
+
+// Bandwidth snapshots
+export const createBandwidthSnapshot = (data: any) => api.post('/api/bandwidth/snapshot', data);
+export const listBandwidthSnapshots = (params?: { deviceId?: string; customerId?: string; startDate?: string; endDate?: string; limit?: string }) =>
+  api.get<BandwidthSnapshot[]>('/api/bandwidth/snapshots', { params });
+
+// Expiry cron
+export const runExpiryCron = () => api.post('/api/expiry-cron');
+
+// Wallet
+export const getWalletBalance = () => api.get<{ balance: number; currency: string }>('/api/wallet/balance');
+export const walletTopUp = (data: any) => api.post('/api/wallet/top-up', data);
+export const walletRenewPlan = (data: any) => api.post('/api/wallet/renew-plan', data);
+export const walletTransactions = (params?: { customerId?: string; limit?: string }) =>
+  api.get('/api/wallet/transactions', { params });
+export const walletAutoRenew = () => api.post('/api/wallet/auto-renew');

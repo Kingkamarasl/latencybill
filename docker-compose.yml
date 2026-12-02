@@ -1,0 +1,62 @@
+version: "3.8"
+
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: mikrotik-billing-db
+    environment:
+      POSTGRES_USER: billing
+      POSTGRES_PASSWORD: billingpass
+      POSTGRES_DB: mikrotik_billing
+    volumes:
+      - billing_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U billing -d mikrotik_billing"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build: .
+    container_name: mikrotik-billing-app
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://billing:billingpass@db:5432/mikrotik_billing
+      PORT: 3000
+      RADIUS_SECRET: ${RADIUS_SECRET:?RADIUS_SECRET must be set (e.g. in .env)}
+      RADIUS_AUTH_PORT: 1812
+      RADIUS_ACCT_PORT: 1813
+      COA_PORT: 3799
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASS: ${ADMIN_PASS:?ADMIN_PASS must be set (e.g. in .env)}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (e.g. in .env)}
+      NODE_ENV: production
+      SERVER_IP: 0.0.0.0
+      PAYMENT_PROVIDER: mock
+    ports:
+      - "3000:3000"
+      - "1812:1812/udp"
+      - "1813:1813/udp"
+      - "3799:3799/udp"
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: mikrotik-billing-frontend
+    depends_on:
+      app:
+        condition: service_started
+    environment:
+      VITE_API_BASE: http://localhost:3000
+    ports:
+      - "5173:80"
+    restart: unless-stopped
+
+volumes:
+  billing_data:

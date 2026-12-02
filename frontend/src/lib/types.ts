@@ -1,0 +1,234 @@
+export interface User {
+  id: string;
+  username: string;
+  role: string;
+  tenant_id?: string | null;
+  plan_id?: string;
+  company_name?: string;
+}
+
+export interface AuthResponse {
+  token: string;
+  user: User;
+}
+
+export interface Customer {
+  id: string;
+  username: string;
+  email?: string | null;
+  phone?: string | null;
+  status: string;
+  credit_balance: number;
+  mac_address?: string | null;
+  expiry_date?: string | null;
+  grace_period_days: number;
+  simultaneous_sessions: number;
+  static_ip?: string | null;
+  plan_id?: string | null;
+  plan_name?: string | null;
+  speed_download_kbps?: number | null;
+  speed_upload_kbps?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Plan {
+  id: string;
+  name: string;
+  description?: string | null;
+  price: number;
+  currency: string;
+  billing_cycle: string;
+  speed_download_kbps?: number | null;
+  speed_upload_kbps?: number | null;
+  data_limit_mb?: number | null;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface Device {
+  id: string;
+  name: string;
+  ip_address: string;
+  secret: string;
+  model?: string | null;
+  location?: string | null;
+  is_active: boolean;
+  api_enabled: boolean;
+  api_port: number;
+  wg_enabled?: boolean;
+  wg_public_key?: string | null;
+  wg_tunnel_ip?: string | null;
+  wg_port?: number | null;
+  status: string;
+  last_seen?: string | null;
+  cpu_load?: string | null;
+  uptime?: string | null;
+  version?: string | null;
+  board_name?: string | null;
+  active_users: number;
+  created_at: string;
+}
+
+export interface DeviceDiagnostics {
+  status: string;
+  radiusTrafficFresh: boolean;
+  lastSeen?: string | null;
+  secondsSinceSeen?: number | null;
+  activeSessions: number;
+  wireguard: {
+    enabled: boolean;
+    tunnelIp?: string | null;
+    onboarded: boolean;
+  };
+  issues: string[];
+  recommendation?: string | null;
+}
+
+export interface DeviceHealth {
+  device: Device;
+  diagnostics: DeviceDiagnostics;
+}
+
+export interface WireguardOnboarding {
+  device: Device;
+  tunnelIp: string;
+  routerPublicKey: string;
+  serverPeerConfig: string;
+  setupScript: string;
+}
+
+export interface Session {
+  id: string;
+  session_id: string;
+  calling_station_id?: string | null;
+  framed_ip_address?: string | null;
+  input_octets: number;
+  output_octets: number;
+  start_time: string;
+  stop_time?: string | null;
+  is_active: boolean;
+  customer_name: string;
+  device_name: string;
+}
+
+export interface Invoice {
+  id: string;
+  invoice_number: string;
+  customer_id: string;
+  plan_id?: string | null;
+  amount: number;
+  currency: string;
+  status: string;
+  issue_date: string;
+  due_date?: string | null;
+  paid_date?: string | null;
+  description?: string | null;
+  customer_name?: string;
+  plan_name?: string | null;
+  created_at: string;
+}
+
+export interface Payment {
+  id: string;
+  invoice_id: string;
+  customer_id: string;
+  amount: number;
+  currency: string;
+  method: string;
+  provider: string;
+  reference?: string | null;
+  status: string;
+  paid_at: string;
+  customer_name?: string;
+  invoice_number?: string;
+}
+
+export interface Voucher {
+  id: string;
+  code: string;
+  plan_id: string;
+  amount_paid: number;
+  currency: string;
+  status: string;
+  expires_at?: string | null;
+  max_uses: number;
+  used_count: number;
+  redeemed_by?: string | null;
+  batch_id?: string | null;
+  plan_name?: string;
+  redeemed_by_username?: string;
+  created_at: string;
+}
+
+export interface SupportTicket {
+  id: string;
+  tenant_id: string;
+  customer_id?: string | null;
+  reseller_id?: string | null;
+  subject: string;
+  description: string;
+  status: string;
+  priority: string;
+  assigned_to?: string | null;
+  customer_name?: string | null;
+  assigned_to_name?: string | null;
+  created_at: string;
+  updated_at: string;
+  messages?: TicketMessage[];
+}
+
+export interface TicketMessage {
+  id: string;
+  ticket_id: string;
+  sender_type: string;
+  sender_id?: string | null;
+  sender_name: string;
+  message: string;
+  is_internal: boolean;
+  created_at: string;
+}
+
+export interface NetworkAlert {
+  id: string;
+  tenant_id: string;
+  device_id?: string | null;
+  alert_type: string;
+  severity: string;
+  message: string;
+  is_acknowledged: boolean;
+  acknowledged_by?: string | null;
+  acknowledged_at?: string | null;
+  resolved_at?: string | null;
+  device_name?: string | null;
+  created_at: string;
+}
+
+export interface BandwidthSnapshot {
+  id: string;
+  tenant_id: string;
+  device_id?: string | null;
+  customer_id?: string | null;
+  input_bytes: number;
+  output_bytes: number;
+  recorded_at: string;
+}
+
+export interface Stats {
+  totalCustomers: number;
+  activeSessions: number;
+  totalRevenue: number;
+  unpaidInvoices: number;
+}
+
+export interface Reseller {
+  id: string;
+  username: string;
+  email?: string | null;
+  phone?: string | null;
+  company_name?: string | null;
+  wallet_balance: number;
+  commission_rate: number;
+  status: string;
+  created_at: string;
+}
