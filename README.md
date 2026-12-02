@@ -1,5 +1,13 @@
 # MikroTik Billing Server
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Node.js](https://img.shields.io/badge/Node.js-18+-green.svg)](https://nodejs.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15-blue.svg)](https://www.postgresql.org/)
+[![Docker](https://img.shields.io/badge/Docker-Ready-blue.svg)](https://www.docker.com/)
+[![RADIUS](https://img.shields.io/badge/RADIUS-1812%2F1813%2F3799-orange.svg)](https://en.wikipedia.org/wiki/RADIUS)
+
+A complete RADIUS-based billing system for MikroTik routers...
+
 A complete RADIUS-based billing system for MikroTik routers, similar to CentipidBilling.
 Built with Node.js, Express, PostgreSQL, and the `node-radius` library.
 
