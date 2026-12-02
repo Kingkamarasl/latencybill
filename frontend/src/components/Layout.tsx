@@ -18,6 +18,7 @@ const navItems = [
   { name: 'Support', href: '/support', icon: HelpCircle },
   { name: 'Alerts', href: '/alerts', icon: AlertCircle },
   { name: 'Reports', href: '/reports', icon: BarChart3 },
+  { name: 'Bandwidth', href: '/bandwidth', icon: Activity },
   { name: 'Team', href: '/account/team', icon: Users },
   { name: 'Account', href: '/account/security', icon: ShieldCheck },
   { name: 'Settings', href: '/settings', icon: Settings },

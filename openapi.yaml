@@ -1,0 +1,2635 @@
+openapi: 3.0.3
+info:
+  title: MikroTik Billing Server API
+  version: 3.0.0
+  description: |
+    A complete RADIUS-based billing system for MikroTik routers.
+
+    ## Authentication
+    The API supports two authentication methods:
+    1. **Legacy Bearer JWT** - `Authorization: Bearer <token>` via `POST /api/auth/login`
+    2. **Auth V2 Cookie Sessions** - `POST /api/auth/v2/login` sets httpOnly cookies
+
+    ## Rate Limiting
+    Public endpoints (enrollment, signup, login) are rate-limited per IP.
+
+    ## Multi-tenancy
+    All data is scoped to a tenant. Resolve the tenant via:
+    - `X-Tenant-Id` header (UUID)
+    - `X-Tenant-Subdomain` header
+    - JWT `tenant_id` claim
+    - Default tenant (first active)
+
+servers:
+  - url: http://localhost:3000
+    description: Local development
+  - url: https://api.your-isp.local
+    description: Production
+
+tags:
+  - name: auth
+    description: Authentication (legacy Bearer JWT)
+  - name: auth-v2
+    description: Authentication V2 (cookie sessions, signup, MFA)
+  - name: customers
+    description: Customer management
+  - name: plans
+    description: Tariff plans
+  - name: devices
+    description: MikroTik routers / NAS devices
+  - name: sessions
+    description: Active user sessions
+  - name: invoices
+    description: Invoices
+  - name: payments
+    description: Payments and webhooks
+  - name: vouchers
+    description: Prepaid voucher codes
+  - name: customer-portal
+    description: Self-service customer endpoints
+  - name: notifications
+    description: Email/SMS notifications
+  - name: reports
+    description: Revenue and churn reports
+  - name: resellers
+    description: Reseller / agent management
+  - name: audit-log
+    description: Immutable audit trail
+  - name: stats
+    description: Dashboard statistics
+  - name: tenants
+    description: Multi-tenancy management
+  - name: feature-flags
+    description: Gradual rollout feature flags
+  - name: wallet
+    description: Prepaid customer wallet
+  - name: support-tickets
+    description: Support ticket system
+  - name: promo-codes
+    description: Discount promo codes
+  - name: referrals
+    description: Customer referral program
+  - name: network-alerts
+    description: Router health alerts
+  - name: bandwidth
+    description: Bandwidth usage snapshots
+  - name: expiry
+    description: Expiry automation cron
+  - name: router-adoption
+    description: Router onboarding (WireGuard tunnel)
+  - name: nas-detail
+    description: NAS config backup, diff, restore, terminal
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Legacy Bearer token from POST /api/auth/login
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: nb_session
+      description: Auth V2 session cookie (httpOnly)
+    csrfAuth:
+      type: apiKey
+      in: header
+      name: x-csrf-token
+      description: CSRF token matching nb_csrf cookie (required for mutating V2 endpoints)
+
+  schemas:
+    Customer:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        email: { type: string, nullable: true }
+        phone: { type: string, nullable: true }
+        status: { type: string, enum: [active, suspended, expired, inactive] }
+        credit_balance: { type: number, format: double }
+        mac_address: { type: string, nullable: true }
+        expiry_date: { type: string, format: date-time, nullable: true }
+        grace_period_days: { type: integer }
+        simultaneous_sessions: { type: integer }
+        static_ip: { type: string, format: ipv4, nullable: true }
+        plan_id: { type: string, format: uuid, nullable: true }
+        plan_name: { type: string, nullable: true }
+        speed_download_kbps: { type: integer, nullable: true }
+        speed_upload_kbps: { type: integer, nullable: true }
+        tenant_id: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    Plan:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string, nullable: true }
+        price: { type: number, format: double }
+        currency: { type: string }
+        billing_cycle: { type: string, enum: [daily, weekly, monthly, yearly] }
+        speed_download_kbps: { type: integer, nullable: true }
+        speed_upload_kbps: { type: integer, nullable: true }
+        data_limit_mb: { type: integer, nullable: true }
+        is_active: { type: boolean }
+        tenant_id: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    Device:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        ip_address: { type: string, format: ipv4 }
+        secret: { type: string, nullable: true, writeOnly: true }
+        model: { type: string, nullable: true }
+        location: { type: string, nullable: true }
+        tenant_id: { type: string, format: uuid }
+        is_active: { type: boolean }
+        api_enabled: { type: boolean }
+        api_port: { type: integer }
+        status: { type: string }
+        last_seen: { type: string, format: date-time, nullable: true }
+        cpu_load: { type: string, nullable: true }
+        uptime: { type: string, nullable: true }
+        version: { type: string, nullable: true }
+        board_name: { type: string, nullable: true }
+        active_users: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    Session:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        session_id: { type: string }
+        calling_station_id: { type: string, nullable: true }
+        framed_ip_address: { type: string, nullable: true }
+        input_octets: { type: integer }
+        output_octets: { type: integer }
+        start_time: { type: string, format: date-time }
+        stop_time: { type: string, format: date-time, nullable: true }
+        is_active: { type: boolean }
+        customer_name: { type: string }
+        device_name: { type: string }
+
+    Invoice:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        invoice_number: { type: string }
+        customer_id: { type: string, format: uuid }
+        plan_id: { type: string, format: uuid, nullable: true }
+        amount: { type: number, format: double }
+        currency: { type: string }
+        status: { type: string, enum: [unpaid, paid, void, overdue] }
+        issue_date: { type: string, format: date-time }
+        due_date: { type: string, format: date-time, nullable: true }
+        paid_date: { type: string, format: date-time, nullable: true }
+        description: { type: string, nullable: true }
+        customer_name: { type: string, nullable: true }
+        plan_name: { type: string, nullable: true }
+        tenant_id: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+
+    Payment:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        invoice_id: { type: string, format: uuid }
+        customer_id: { type: string, format: uuid }
+        amount: { type: number, format: double }
+        currency: { type: string }
+        method: { type: string }
+        provider: { type: string }
+        reference: { type: string, nullable: true }
+        status: { type: string }
+        paid_at: { type: string, format: date-time }
+        customer_name: { type: string, nullable: true }
+        invoice_number: { type: string, nullable: true }
+        tenant_id: { type: string, format: uuid }
+
+    Voucher:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string }
+        plan_id: { type: string, format: uuid }
+        amount_paid: { type: number, format: double }
+        currency: { type: string }
+        status: { type: string, enum: [unused, redeemed, expired] }
+        expires_at: { type: string, format: date-time, nullable: true }
+        max_uses: { type: integer }
+        used_count: { type: integer }
+        batch_id: { type: string, nullable: true }
+        plan_name: { type: string, nullable: true }
+        tenant_id: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+
+    SupportTicket:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        subject: { type: string }
+        description: { type: string }
+        status: { type: string }
+        priority: { type: string }
+        customer_name: { type: string, nullable: true }
+        assigned_to_name: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    NetworkAlert:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        alert_type: { type: string }
+        severity: { type: string }
+        message: { type: string }
+        is_acknowledged: { type: boolean }
+        device_name: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    Stats:
+      type: object
+      properties:
+        totalCustomers: { type: integer }
+        activeSessions: { type: integer }
+        totalRevenue: { type: number, format: double }
+        unpaidInvoices: { type: integer }
+
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+
+    BandwidthSnapshot:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        device_id: { type: string, format: uuid, nullable: true }
+        customer_id: { type: string, format: uuid, nullable: true }
+        input_bytes: { type: integer }
+        output_bytes: { type: integer }
+        recorded_at: { type: string, format: date-time }
+
+    Reseller:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        email: { type: string, nullable: true }
+        company_name: { type: string, nullable: true }
+        wallet_balance: { type: number, format: double }
+        commission_rate: { type: number, format: double }
+        status: { type: string }
+        created_at: { type: string, format: date-time }
+
+    Tenant:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        subdomain: { type: string }
+        brand_name: { type: string, nullable: true }
+        contact_email: { type: string, nullable: true }
+        plan_tier: { type: string }
+        max_routers: { type: integer }
+        max_customers: { type: integer }
+        subscription_status: { type: string }
+        is_active: { type: boolean }
+        created_at: { type: string, format: date-time }
+
+    FeatureFlag:
+      type: object
+      properties:
+        flag: { type: string }
+        enabled: { type: boolean }
+
+    WalletTransaction:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string }
+        amount: { type: number, format: double }
+        balance_after: { type: number, format: double }
+        reference: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+
+paths:
+  # ===========================================================================
+  # AUTH (Legacy Bearer JWT)
+  # ===========================================================================
+  /api/auth/login:
+    post:
+      tags: [auth]
+      summary: Admin/customer/reseller login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+      responses:
+        '200':
+          description: JWT token
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string }
+                  user:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      username: { type: string }
+                      role: { type: string }
+                      tenant_id: { type: string, nullable: true }
+
+  /api/auth/me:
+    get:
+      tags: [auth]
+      security: [{ bearerAuth: [] }]
+      summary: Get current authenticated user
+      responses:
+        '200':
+          description: User info
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user:
+                    type: object
+
+  # ===========================================================================
+  # CUSTOMERS
+  # ===========================================================================
+  /api/customers:
+    get:
+      tags: [customers]
+      security: [{ bearerAuth: [] }]
+      summary: List customers (tenant-scoped)
+      parameters:
+        - in: query
+          name: active
+          schema: { type: string }
+          description: Filter to active sessions only
+      responses:
+        '200':
+          description: List of customers
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Customer' }
+    post:
+      tags: [customers]
+      security: [{ bearerAuth: [] }]
+      summary: Create a customer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+                email: { type: string }
+                phone: { type: string }
+                plan_id: { type: string, format: uuid }
+                mac_address: { type: string }
+      responses:
+        '201':
+          description: Customer created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Customer' }
+
+  /api/customers/{id}:
+    get:
+      tags: [customers]
+      security: [{ bearerAuth: [] }]
+      summary: Get one customer
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Customer object
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Customer' }
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    patch:
+      tags: [customers]
+      security: [{ bearerAuth: [] }]
+      summary: Update a customer
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: { type: string }
+                plan_id: { type: string, format: uuid }
+                credit_balance: { type: number }
+                mac_address: { type: string }
+                expiry_date: { type: string, format: date-time }
+                grace_period_days: { type: integer }
+                simultaneous_sessions: { type: integer }
+                static_ip: { type: string }
+      responses:
+        '200':
+          description: Updated customer
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Customer' }
+
+  /api/customers/{id}/disconnect:
+    post:
+      tags: [customers]
+      security: [{ bearerAuth: [] }]
+      summary: Disconnect a customer's active session (RADIUS Disconnect-Request)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Disconnect result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+
+  /api/customers/{id}/coa:
+    post:
+      tags: [customers]
+      security: [{ bearerAuth: [] }]
+      summary: Change rate-limit on active session (RADIUS CoA-Request)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rate_limit: { type: string, example: "5120k/1024k" }
+      responses:
+        '200':
+          description: CoA result
+
+  /api/expiring-soon:
+    get:
+      tags: [customers]
+      security: [{ bearerAuth: [] }]
+      summary: List customers expiring soon
+      parameters:
+        - in: query
+          name: days
+          schema: { type: integer, default: 7 }
+      responses:
+        '200':
+          description: List of expiring customers
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Customer' }
+
+  # ===========================================================================
+  # PLANS
+  # ===========================================================================
+  /api/plans:
+    get:
+      tags: [plans]
+      security: [{ bearerAuth: [] }]
+      summary: List plans
+      responses:
+        '200':
+          description: List of plans
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Plan' }
+    post:
+      tags: [plans]
+      security: [{ bearerAuth: [] }]
+      summary: Create a plan
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, price]
+              properties:
+                name: { type: string }
+                description: { type: string }
+                price: { type: number }
+                currency: { type: string }
+                billing_cycle: { type: string }
+                speed_download_kbps: { type: integer }
+                speed_upload_kbps: { type: integer }
+                data_limit_mb: { type: integer }
+      responses:
+        '201':
+          description: Plan created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Plan' }
+
+  # ===========================================================================
+  # DEVICES
+  # ===========================================================================
+  /api/devices:
+    get:
+      tags: [devices]
+      security: [{ bearerAuth: [] }]
+      summary: List MikroTik devices
+      responses:
+        '200':
+          description: List of devices
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Device' }
+    post:
+      tags: [devices]
+      security: [{ bearerAuth: [] }]
+      summary: Register a device
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, ip_address, secret]
+              properties:
+                name: { type: string }
+                ip_address: { type: string }
+                secret: { type: string }
+                model: { type: string }
+                location: { type: string }
+      responses:
+        '201':
+          description: Device created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Device' }
+
+  /api/devices/{id}/health:
+    get:
+      tags: [devices]
+      security: [{ bearerAuth: [] }]
+      summary: Get device health diagnostics
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Device health
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  device: { $ref: '#/components/schemas/Device' }
+                  diagnostics:
+                    type: object
+
+  /api/devices/{id}/ping:
+    post:
+      tags: [devices]
+      security: [{ bearerAuth: [] }]
+      summary: Ping a device
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Ping result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reachable: { type: boolean }
+                  status: { type: string }
+
+  /api/devices/{id}/setup-script:
+    get:
+      tags: [devices]
+      security: [{ bearerAuth: [] }]
+      summary: Generate RouterOS setup script
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Setup script text
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  script: { type: string }
+                  mode: { type: string }
+
+  # ===========================================================================
+  # SESSIONS
+  # ===========================================================================
+  /api/sessions:
+    get:
+      tags: [sessions]
+      security: [{ bearerAuth: [] }]
+      summary: List sessions
+      parameters:
+        - in: query
+          name: active
+          schema: { type: string }
+      responses:
+        '200':
+          description: List of sessions
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Session' }
+
+  # ===========================================================================
+  # INVOICES
+  # ===========================================================================
+  /api/invoices:
+    get:
+      tags: [invoices]
+      security: [{ bearerAuth: [] }]
+      summary: List invoices
+      responses:
+        '200':
+          description: List of invoices
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Invoice' }
+
+  /api/invoices/{id}/pdf:
+    get:
+      tags: [invoices]
+      security: [{ bearerAuth: [] }]
+      summary: Download invoice as PDF
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: PDF file
+          content:
+            application/pdf: {}
+
+  # ===========================================================================
+  # PAYMENTS
+  # ===========================================================================
+  /api/payments:
+    get:
+      tags: [payments]
+      security: [{ bearerAuth: [] }]
+      summary: List payments
+      parameters:
+        - in: query
+          name: customerId
+          schema: { type: string }
+        - in: query
+          name: invoiceId
+          schema: { type: string }
+      responses:
+        '200':
+          description: List of payments
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Payment' }
+
+  /api/payments/create:
+    post:
+      tags: [payments]
+      security: [{ bearerAuth: [] }]
+      summary: Create a payment checkout session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [invoiceId, amount]
+              properties:
+                invoiceId: { type: string, format: uuid }
+                amount: { type: number }
+                successUrl: { type: string }
+                cancelUrl: { type: string }
+                description: { type: string }
+      responses:
+        '200':
+          description: Checkout session
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  paymentId: { type: string }
+                  checkoutUrl: { type: string }
+                  amount: { type: number }
+                  currency: { type: string }
+                  provider: { type: string }
+                  idempotencyKey: { type: string }
+
+  /api/payments/manual:
+    post:
+      tags: [payments]
+      security: [{ bearerAuth: [] }]
+      summary: Record manual payment (cash, bank, mobile money)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [invoiceId, customerId, amount, method]
+              properties:
+                invoiceId: { type: string, format: uuid }
+                customerId: { type: string, format: uuid }
+                amount: { type: number }
+                currency: { type: string }
+                method: { type: string }
+                reference: { type: string }
+      responses:
+        '201':
+          description: Payment recorded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Payment' }
+
+  # ===========================================================================
+  # WEBHOOKS
+  # ===========================================================================
+  /api/webhooks/stripe:
+    post:
+      tags: [payments]
+      summary: Stripe webhook endpoint
+      requestBody:
+        required: true
+        content:
+          application/json: {}
+      responses:
+        '200':
+          description: Webhook received
+
+  /api/webhooks/mock:
+    post:
+      tags: [payments]
+      summary: Mock webhook for testing
+      requestBody:
+        required: true
+        content:
+          application/json: {}
+      responses:
+        '200':
+          description: Webhook received
+
+  # ===========================================================================
+  # VOUCHERS
+  # ===========================================================================
+  /api/vouchers:
+    get:
+      tags: [vouchers]
+      security: [{ bearerAuth: [] }]
+      summary: List vouchers
+      parameters:
+        - in: query
+          name: status
+          schema: { type: string }
+        - in: query
+          name: batchId
+          schema: { type: string }
+        - in: query
+          name: planId
+          schema: { type: string }
+      responses:
+        '200':
+          description: List of vouchers
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Voucher' }
+    post:
+      tags: [vouchers]
+      security: [{ bearerAuth: [] }]
+      summary: Generate a batch of voucher codes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [count, planId]
+              properties:
+                count: { type: integer }
+                planId: { type: string, format: uuid }
+                amountPaid: { type: number }
+                currency: { type: string }
+                expiresInDays: { type: integer }
+                batchId: { type: string }
+                maxUses: { type: integer }
+      responses:
+        '201':
+          description: Vouchers generated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  batchId: { type: string }
+                  count: { type: integer }
+                  vouchers:
+                    type: array
+                    items: { $ref: '#/components/schemas/Voucher' }
+
+  /api/vouchers/redeem:
+    post:
+      tags: [vouchers]
+      security: [{ bearerAuth: [] }]
+      summary: Redeem a voucher code (customer self-service)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        '200':
+          description: Voucher redeemed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  voucher:
+                    type: object
+                  plan:
+                    type: object
+                  message: { type: string }
+
+  # ===========================================================================
+  # CUSTOMER PORTAL
+  # ===========================================================================
+  /api/customer/me:
+    get:
+      tags: [customer-portal]
+      security: [{ bearerAuth: [] }]
+      summary: Customer profile
+      responses:
+        '200':
+          description: Customer object
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Customer' }
+
+  /api/customer/usage:
+    get:
+      tags: [customer-portal]
+      security: [{ bearerAuth: [] }]
+      summary: Customer usage history
+      responses:
+        '200':
+          description: Sessions and totals
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sessions:
+                    type: array
+                    items: { $ref: '#/components/schemas/Session' }
+                  totals:
+                    type: object
+
+  /api/customer/invoices:
+    get:
+      tags: [customer-portal]
+      security: [{ bearerAuth: [] }]
+      summary: Customer invoices
+      responses:
+        '200':
+          description: List of invoices
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Invoice' }
+
+  # ===========================================================================
+  # NOTIFICATIONS
+  # ===========================================================================
+  /api/notifications:
+    get:
+      tags: [notifications]
+      security: [{ bearerAuth: [] }]
+      summary: List sent notifications
+      responses:
+        '200':
+          description: List of notifications
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Error' }
+    post:
+      tags: [notifications]
+      security: [{ bearerAuth: [] }]
+      summary: Send email or SMS notification
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to, channel]
+              properties:
+                to: { type: string }
+                channel: { type: string, enum: [email, sms] }
+                templateName: { type: string }
+                subject: { type: string }
+                message: { type: string }
+                vars: { type: object }
+      responses:
+        '200':
+          description: Notification sent
+
+  # ===========================================================================
+  # REPORTS
+  # ===========================================================================
+  /api/reports/revenue:
+    get:
+      tags: [reports]
+      security: [{ bearerAuth: [] }]
+      summary: Revenue by day
+      parameters:
+        - in: query
+          name: startDate
+          schema: { type: string }
+        - in: query
+          name: endDate
+          schema: { type: string }
+      responses:
+        '200':
+          description: Revenue data
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    day: { type: string }
+                    invoice_count: { type: integer }
+                    paid_revenue: { type: number }
+                    unpaid_revenue: { type: number }
+                    overdue_revenue: { type: number }
+
+  /api/reports/by-plan:
+    get:
+      tags: [reports]
+      security: [{ bearerAuth: [] }]
+      summary: Revenue and customer count by plan
+      responses:
+        '200':
+          description: Plan report
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    plan_name: { type: string }
+                    price: { type: number }
+                    invoice_count: { type: integer }
+                    revenue: { type: number }
+                    customer_count: { type: integer }
+
+  /api/reports/churn:
+    get:
+      tags: [reports]
+      security: [{ bearerAuth: [] }]
+      summary: Customer count by status
+      responses:
+        '200':
+          description: Churn report
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    status: { type: string }
+                    customer_count: { type: integer }
+
+  # ===========================================================================
+  # RESELLERS
+  # ===========================================================================
+  /api/resellers:
+    get:
+      tags: [resellers]
+      security: [{ bearerAuth: [] }]
+      summary: List resellers
+      responses:
+        '200':
+          description: List of resellers
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Reseller' }
+    post:
+      tags: [resellers]
+      security: [{ bearerAuth: [] }]
+      summary: Create a reseller
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+                email: { type: string }
+                phone: { type: string }
+                companyName: { type: string }
+                commissionRate: { type: number }
+      responses:
+        '201':
+          description: Reseller created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Reseller' }
+
+  /api/resellers/{id}/commissions:
+    get:
+      tags: [resellers]
+      security: [{ bearerAuth: [] }]
+      summary: Reseller commission earnings
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Commission list
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Payment' }
+
+  # ===========================================================================
+  # AUDIT LOG
+  # ===========================================================================
+  /api/audit-log:
+    get:
+      tags: [audit-log]
+      security: [{ bearerAuth: [] }]
+      summary: Immutable audit trail
+      parameters:
+        - in: query
+          name: actorType
+          schema: { type: string }
+        - in: query
+          name: entityType
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer, default: 100 }
+      responses:
+        '200':
+          description: Audit log entries
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+
+  # ===========================================================================
+  # STATS
+  # ===========================================================================
+  /api/stats:
+    get:
+      tags: [stats]
+      security: [{ bearerAuth: [] }]
+      summary: Dashboard statistics
+      responses:
+        '200':
+          description: Stats object
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Stats' }
+
+  # ===========================================================================
+  # TENANTS
+  # ===========================================================================
+  /api/tenants:
+    get:
+      tags: [tenants]
+      security: [{ bearerAuth: [] }]
+      summary: List tenants
+      responses:
+        '200':
+          description: List of tenants
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Tenant' }
+    post:
+      tags: [tenants]
+      security: [{ bearerAuth: [] }]
+      summary: Create a tenant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, subdomain]
+              properties:
+                name: { type: string }
+                subdomain: { type: string }
+                brandName: { type: string }
+                contactEmail: { type: string }
+                planTier: { type: string }
+                maxRouters: { type: integer }
+                maxCustomers: { type: integer }
+      responses:
+        '201':
+          description: Tenant created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Tenant' }
+
+  /api/tenants/{id}:
+    get:
+      tags: [tenants]
+      security: [{ bearerAuth: [] }]
+      summary: Get tenant details
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Tenant object
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Tenant' }
+    patch:
+      tags: [tenants]
+      security: [{ bearerAuth: [] }]
+      summary: Update a tenant
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                planTier: { type: string }
+                maxRouters: { type: integer }
+                maxCustomers: { type: integer }
+                subscriptionStatus: { type: string }
+      responses:
+        '200':
+          description: Updated tenant
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Tenant' }
+
+  # ===========================================================================
+  # FEATURE FLAGS
+  # ===========================================================================
+  /api/feature-flags:
+    get:
+      tags: [feature-flags]
+      security: [{ bearerAuth: [] }]
+      summary: List feature flags for tenant
+      responses:
+        '200':
+          description: Feature flags map
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: { type: boolean }
+
+  /api/feature-flags/{flag}:
+    patch:
+      tags: [feature-flags]
+      security: [{ bearerAuth: [] }]
+      summary: Set feature flag for tenant
+      parameters:
+        - in: path
+          name: flag
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+      responses:
+        '200':
+          description: Flag updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  flag: { type: string }
+                  enabled: { type: boolean }
+                  tenantId: { type: string, format: uuid }
+
+  # ===========================================================================
+  # WALLET
+  # ===========================================================================
+  /api/wallet/balance:
+    get:
+      tags: [wallet]
+      security: [{ bearerAuth: [] }]
+      summary: Get customer wallet balance
+      parameters:
+        - in: query
+          name: customerId
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Balance
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  balance: { type: number }
+                  currency: { type: string }
+
+  /api/wallet/top-up:
+    post:
+      tags: [wallet]
+      security: [{ bearerAuth: [] }]
+      summary: Top up customer wallet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customerId, amount]
+              properties:
+                customerId: { type: string, format: uuid }
+                amount: { type: number }
+                reference: { type: string }
+                description: { type: string }
+      responses:
+        '200':
+          description: Top-up result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  balanceAfter: { type: number }
+                  transactionId: { type: string, format: uuid }
+
+  /api/wallet/renew-plan:
+    post:
+      tags: [wallet]
+      security: [{ bearerAuth: [] }]
+      summary: Renew plan from wallet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customerId, planPrice]
+              properties:
+                customerId: { type: string, format: uuid }
+                planPrice: { type: number }
+                invoiceId: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Renewal result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  balanceAfter: { type: number }
+                  reason: { type: string }
+
+  /api/wallet/transactions:
+    get:
+      tags: [wallet]
+      security: [{ bearerAuth: [] }]
+      summary: Wallet transaction history
+      parameters:
+        - in: query
+          name: customerId
+          schema: { type: string, format: uuid }
+        - in: query
+          name: limit
+          schema: { type: integer, default: 50 }
+      responses:
+        '200':
+          description: Transactions
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/WalletTransaction' }
+
+  /api/wallet/auto-renew:
+    post:
+      tags: [wallet]
+      security: [{ bearerAuth: [] }]
+      summary: Trigger auto-renew for expiring customers
+      responses:
+        '200':
+          description: Auto-renew results
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  results:
+                    type: array
+                    items: { $ref: '#/components/schemas/WalletTransaction' }
+
+  # ===========================================================================
+  # SUPPORT TICKETS
+  # ===========================================================================
+  /api/support/tickets:
+    get:
+      tags: [support-tickets]
+      security: [{ bearerAuth: [] }]
+      summary: List support tickets
+      parameters:
+        - in: query
+          name: status
+          schema: { type: string }
+        - in: query
+          name: customerId
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer, default: 50 }
+      responses:
+        '200':
+          description: List of tickets
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/SupportTicket' }
+    post:
+      tags: [support-tickets]
+      security: [{ bearerAuth: [] }]
+      summary: Create a support ticket
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [subject, description]
+              properties:
+                subject: { type: string }
+                description: { type: string }
+                priority: { type: string }
+      responses:
+        '201':
+          description: Ticket created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupportTicket' }
+
+  /api/support/tickets/{id}:
+    get:
+      tags: [support-tickets]
+      security: [{ bearerAuth: [] }]
+      summary: Get ticket with messages
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Ticket object
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupportTicket' }
+    patch:
+      tags: [support-tickets]
+      security: [{ bearerAuth: [] }]
+      summary: Update ticket status
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: { type: string }
+                assignedTo: { type: string, format: uuid }
+                priority: { type: string }
+      responses:
+        '200':
+          description: Updated ticket
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupportTicket' }
+
+  /api/support/tickets/{id}/messages:
+    post:
+      tags: [support-tickets]
+      security: [{ bearerAuth: [] }]
+      summary: Add a message to a ticket
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message]
+              properties:
+                message: { type: string }
+                isInternal: { type: boolean }
+      responses:
+        '201':
+          description: Message created
+
+  /api/support/tickets/stats:
+    get:
+      tags: [support-tickets]
+      security: [{ bearerAuth: [] }]
+      summary: Ticket statistics
+      responses:
+        '200':
+          description: Stats by status and priority
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    status: { type: string }
+                    priority: { type: string }
+                    count: { type: integer }
+
+  # ===========================================================================
+  # PROMO CODES
+  # ===========================================================================
+  /api/promo-codes:
+    get:
+      tags: [promo-codes]
+      security: [{ bearerAuth: [] }]
+      summary: List promo codes
+      responses:
+        '200':
+          description: List of promo codes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+    post:
+      tags: [promo-codes]
+      security: [{ bearerAuth: [] }]
+      summary: Create a promo code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, discountType, discountValue]
+              properties:
+                code: { type: string }
+                description: { type: string }
+                discountType: { type: string }
+                discountValue: { type: number }
+                appliesTo: { type: string }
+                planId: { type: string, format: uuid }
+                maxUses: { type: integer }
+                validUntil: { type: string, format: date-time }
+      responses:
+        '201':
+          description: Promo code created
+
+  /api/promo-codes/validate:
+    post:
+      tags: [promo-codes]
+      security: [{ bearerAuth: [] }]
+      summary: Validate a promo code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        '200':
+          description: Validation result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  valid: { type: boolean }
+                  promo:
+                    type: object
+
+  # ===========================================================================
+  # REFERRALS
+  # ===========================================================================
+  /api/referrals:
+    get:
+      tags: [referrals]
+      security: [{ bearerAuth: [] }]
+      summary: List referrals
+      responses:
+        '200':
+          description: List of referrals
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+    post:
+      tags: [referrals]
+      security: [{ bearerAuth: [] }]
+      summary: Create a referral
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [referrerCustomerId, referredCustomerId, rewardValue]
+              properties:
+                referrerCustomerId: { type: string, format: uuid }
+                referredCustomerId: { type: string, format: uuid }
+                rewardType: { type: string }
+                rewardValue: { type: number }
+      responses:
+        '201':
+          description: Referral created
+
+  # ===========================================================================
+  # NETWORK ALERTS
+  # ===========================================================================
+  /api/network/alerts:
+    get:
+      tags: [network-alerts]
+      security: [{ bearerAuth: [] }]
+      summary: List network alerts
+      parameters:
+        - in: query
+          name: acknowledged
+          schema: { type: string }
+        - in: query
+          name: deviceId
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer, default: 50 }
+      responses:
+        '200':
+          description: List of alerts
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/NetworkAlert' }
+    post:
+      tags: [network-alerts]
+      security: [{ bearerAuth: [] }]
+      summary: Create a network alert
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [alertType, message]
+              properties:
+                deviceId: { type: string, format: uuid }
+                alertType: { type: string }
+                severity: { type: string }
+                message: { type: string }
+      responses:
+        '201':
+          description: Alert created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NetworkAlert' }
+
+  /api/network/alerts/{id}/acknowledge:
+    patch:
+      tags: [network-alerts]
+      security: [{ bearerAuth: [] }]
+      summary: Acknowledge an alert
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Alert acknowledged
+
+  # ===========================================================================
+  # BANDWIDTH SNAPSHOTS
+  # ===========================================================================
+  /api/bandwidth/snapshot:
+    post:
+      tags: [bandwidth]
+      security: [{ bearerAuth: [] }]
+      summary: Record a bandwidth snapshot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deviceId]
+              properties:
+                deviceId: { type: string, format: uuid }
+                customerId: { type: string, format: uuid }
+                inputBytes: { type: integer }
+                outputBytes: { type: integer }
+                inputPackets: { type: integer }
+                outputPackets: { type: integer }
+                recordedAt: { type: string, format: date-time }
+      responses:
+        '201':
+          description: Snapshot created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BandwidthSnapshot' }
+
+  /api/bandwidth/snapshots:
+    get:
+      tags: [bandwidth]
+      security: [{ bearerAuth: [] }]
+      summary: List bandwidth snapshots
+      parameters:
+        - in: query
+          name: deviceId
+          schema: { type: string }
+        - in: query
+          name: customerId
+          schema: { type: string }
+        - in: query
+          name: startDate
+          schema: { type: string }
+        - in: query
+          name: endDate
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer, default: 100 }
+      responses:
+        '200':
+          description: List of snapshots
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/BandwidthSnapshot' }
+
+  # ===========================================================================
+  # EXPIRY CRON
+  # ===========================================================================
+  /api/expiry-cron:
+    post:
+      tags: [expiry]
+      security: [{ bearerAuth: [] }]
+      summary: Manually trigger expiry check
+      responses:
+        '200':
+          description: Expiry cron result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+
+  # ===========================================================================
+  # ROUTER ADOPTION (Feature 1)
+  # ===========================================================================
+  /api/adoption/enrollments:
+    get:
+      tags: [router-adoption]
+      security: [{ bearerAuth: [] }]
+      summary: List enrollments
+      responses:
+        '200':
+          description: List of enrollments
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Error' }
+    post:
+      tags: [router-adoption]
+      security: [{ bearerAuth: [] }]
+      summary: Create an enrollment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                location: { type: string }
+                serviceType: { type: string }
+                wanInterface: { type: string }
+                lanInterfaces:
+                  type: array
+                  items: { type: string }
+                routerosVersion: { type: string }
+                ttlMinutes: { type: integer }
+      responses:
+        '201':
+          description: Enrollment created with token
+
+  /api/enroll:
+    post:
+      tags: [router-adoption]
+      summary: Router contacts billing server (public)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, pubkey]
+              properties:
+                token: { type: string }
+                pubkey: { type: string }
+                identity: { type: string }
+                board: { type: string }
+                version: { type: string }
+      responses:
+        '200':
+          description: Registration result
+
+  /api/enroll/script:
+    get:
+      tags: [router-adoption]
+      summary: Download tailored adopt.rsc script (public)
+      parameters:
+        - in: query
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: RouterOS script text
+          content:
+            text/plain: {}
+
+  /api/enroll/complete:
+    get:
+      tags: [router-adoption]
+      summary: Report adoption completion (public)
+      parameters:
+        - in: query
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Completion result
+
+  # ===========================================================================
+  # NAS DETAIL (Feature 2)
+  # ===========================================================================
+  /api/devices/{id}/detail:
+    get:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: Device detail with diagnostics
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Device detail object
+
+  /api/devices/{id}/discovery:
+    get:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: Discover router neighbors, leases, ARP, etc.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Discovery data
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/devices/{id}/actions:
+    post:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: Run a router action (reboot, rename, upgrade, etc.)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { type: string }
+                params: { type: object }
+      responses:
+        '200':
+          description: Action result
+
+  /api/devices/{id}/config/{section}:
+    get:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: List config section (interfaces, firewall, queues, etc.)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: path
+          name: section
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Config records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  section: { type: string }
+                  records:
+                    type: array
+                    items:
+                      type: object
+    post:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: Mutate config section (add/set/remove)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: path
+          name: section
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [op]
+              properties:
+                op: { type: string, enum: [add, set, remove] }
+                id: { type: string }
+                attrs: { type: object }
+                autoRevertMinutes: { type: integer }
+      responses:
+        '200':
+          description: Mutation result
+
+  /api/devices/{id}/backups:
+    get:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: List config backups
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: List of backups
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+    post:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: Take a config backup
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label: { type: string }
+      responses:
+        '201':
+          description: Backup created
+
+  /api/config-backups/{bid}:
+    get:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: Get backup contents
+      parameters:
+        - in: path
+          name: bid
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Backup object
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  contents: { type: string }
+
+  /api/config-backups/{bid}/diff:
+    get:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: Diff two config backups
+      parameters:
+        - in: path
+          name: bid
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: against
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Diff result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  base: { type: string }
+                  against: { type: string }
+                  removed:
+                    type: array
+                    items:
+                      type: object
+                  added:
+                    type: array
+                    items:
+                      type: object
+
+  /api/config-backups/{bid}/restore:
+    post:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: Restore a config backup
+      parameters:
+        - in: path
+          name: bid
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                revertMinutes: { type: integer }
+      responses:
+        '200':
+          description: Restore result
+
+  /api/devices/{id}/revert-jobs:
+    get:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: List revert jobs
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: List of revert jobs
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Error' }
+
+  /api/revert-jobs/{jid}/confirm:
+    post:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: Confirm a revert job (cancel auto-revert)
+      parameters:
+        - in: path
+          name: jid
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Confirmation result
+
+  /api/revert-jobs/{jid}/revert-now:
+    post:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: Execute a revert job immediately
+      parameters:
+        - in: path
+          name: jid
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Revert result
+
+  /api/devices/{id}/terminal-sessions:
+    get:
+      tags: [nas-detail]
+      security: [{ bearerAuth: [] }]
+      summary: List terminal sessions
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: List of terminal sessions
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Error' }
+
+  # ===========================================================================
+  # WIREGUARD ONBOARDING
+  # ===========================================================================
+  /api/devices/{id}/wireguard/generate:
+    post:
+      tags: [router-adoption]
+      security: [{ bearerAuth: [] }]
+      summary: Generate WireGuard onboarding config
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: WireGuard config
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  device: { $ref: '#/components/schemas/Device' }
+                  tunnelIp: { type: string }
+                  routerPublicKey: { type: string }
+                  serverPeerConfig: { type: string }
+                  setupScript: { type: string }
+
+  /api/devices/{id}/wireguard/peer-config:
+    get:
+      tags: [router-adoption]
+      security: [{ bearerAuth: [] }]
+      summary: Get server-side WireGuard peer config
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Peer config
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  peerConfig: { type: string }
+
+  # ===========================================================================
+  # DEVICE WIREGUARD / REPAIR / UNADOPT
+  # ===========================================================================
+  /api/devices/{id}/repair-script:
+    get:
+      tags: [router-adoption]
+      security: [{ bearerAuth: [] }]
+      summary: Generate repair script
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Repair script
+
+  /api/devices/{id}/unadopt-script:
+    get:
+      tags: [router-adoption]
+      security: [{ bearerAuth: [] }]
+      summary: Generate un-adopt script
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Un-adopt script
+
+  # ===========================================================================
+  # AUTH V2 (Cookie Sessions)
+  # ===========================================================================
+  /api/auth/v2/signup:
+    post:
+      tags: [auth-v2]
+      summary: Tenant signup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [businessName, email, fullName, password]
+              properties:
+                businessName: { type: string }
+                email: { type: string }
+                fullName: { type: string }
+                password: { type: string }
+                phone: { type: string }
+                country: { type: string }
+                captchaToken: { type: string }
+      responses:
+        '201':
+          description: Signup result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  userId: { type: string }
+                  tenantId: { type: string }
+                  subdomain: { type: string }
+                  verificationSent: { type: boolean }
+
+  /api/auth/v2/login:
+    post:
+      tags: [auth-v2]
+      summary: Login with email/password (sets session cookie)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string }
+                password: { type: string }
+                captchaToken: { type: string }
+      responses:
+        '200':
+          description: Login result (may require MFA)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string }
+                  user: { type: object }
+                  csrfToken: { type: string }
+                  mfaRequired: { type: boolean }
+                  loginTicket: { type: string }
+
+  /api/auth/v2/logout:
+    post:
+      tags: [auth-v2]
+      summary: Logout (clears session cookie)
+      responses:
+        '200':
+          description: Logout result
+
+  /api/auth/v2/me:
+    get:
+      tags: [auth-v2]
+      summary: Get current v2 user
+      responses:
+        '200':
+          description: User + tenant info
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { type: object }
+                  tenant: { type: object }
+                  token: { type: string }
+
+  /api/auth/v2/verify-email:
+    post:
+      tags: [auth-v2]
+      summary: Verify email with token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        '200':
+          description: Verification result
+
+  /api/auth/v2/forgot-password:
+    post:
+      tags: [auth-v2]
+      summary: Request password reset email
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string }
+      responses:
+        '200':
+          description: Reset email sent
+
+  /api/auth/v2/reset-password:
+    post:
+      tags: [auth-v2]
+      summary: Reset password with token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token: { type: string }
+                password: { type: string }
+      responses:
+        '200':
+          description: Password reset
+
+  /api/auth/v2/mfa/setup:
+    post:
+      tags: [auth-v2]
+      summary: Setup TOTP MFA
+      responses:
+        '200':
+          description: MFA setup result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  secret: { type: string }
+                  otpauthUri: { type: string }
+
+  /api/auth/v2/mfa/enable:
+    post:
+      tags: [auth-v2]
+      summary: Enable MFA with verification code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        '200':
+          description: MFA enabled
+
+  /api/auth/v2/invites:
+    get:
+      tags: [auth-v2]
+      summary: List team invites
+      responses:
+        '200':
+          description: List of invites
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invites:
+                    type: array
+                    items: { $ref: '#/components/schemas/Error' }
+    post:
+      tags: [auth-v2]
+      summary: Create a team invite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, role]
+              properties:
+                email: { type: string }
+                role: { type: string }
+      responses:
+        '201':
+          description: Invite created
+
+  /api/auth/v2/invites/info:
+    get:
+      tags: [auth-v2]
+      summary: Get invite info by token (public)
+      parameters:
+        - in: query
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Invite info
+
+  /api/auth/v2/invites/accept:
+    post:
+      tags: [auth-v2]
+      summary: Accept an invite (public)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, fullName, password]
+              properties:
+                token: { type: string }
+                fullName: { type: string }
+                password: { type: string }
+                captchaToken: { type: string }
+      responses:
+        '200':
+          description: Invite accepted
+
+  /api/auth/v2/invites/{id}/revoke:
+    post:
+      tags: [auth-v2]
+      summary: Revoke an invite
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Invite revoked
+
+  /api/auth/v2/token-check:
+    get:
+      tags: [auth-v2]
+      summary: Verify a Bearer token (audience-checked)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Token valid
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  valid: { type: boolean }
+                  claims:
+                    type: object
+
+  /api/auth/v2/sessions:
+    get:
+      tags: [auth-v2]
+      summary: List user sessions
+      responses:
+        '200':
+          description: Session list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sessions:
+                    type: array
+                    items: { $ref: '#/components/schemas/Error' }
+                  currentSessionId: { type: string }
+
+  /api/auth/v2/sessions/{id}:
+    delete:
+      tags: [auth-v2]
+      summary: Revoke a session
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Session revoked
+
+  /api/auth/v2/sessions/revoke-others:
+    post:
+      tags: [auth-v2]
+      summary: Revoke all other sessions
+      responses:
+        '200':
+          description: Sessions revoked
+
+  /api/auth/v2/mfa/disable:
+    post:
+      tags: [auth-v2]
+      summary: Disable MFA
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string }
+      responses:
+        '200':
+          description: MFA disabled
+
+  /api/auth/v2/phone/send-code:
+    post:
+      tags: [auth-v2]
+      summary: Send phone verification code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone]
+              properties:
+                phone: { type: string }
+      responses:
+        '200':
+          description: Code sent
+
+  /api/auth/v2/phone/verify-code:
+    post:
+      tags: [auth-v2]
+      summary: Verify phone code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        '200':
+          description: Phone verified

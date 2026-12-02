@@ -84,6 +84,7 @@ if (process.env.NODE_ENV === 'production') {
   if (!process.env.JWT_SECRET || JWT_SECRET === 'change-me-in-production') insecure.push('JWT_SECRET');
   if (!process.env.RADIUS_SECRET || RADIUS_SECRET === 'testing123') insecure.push('RADIUS_SECRET');
   if (!process.env.ADMIN_PASS || ADMIN_PASS === 'admin123') insecure.push('ADMIN_PASS');
+  if (!process.env.CREDS_ENC_KEY) insecure.push('CREDS_ENC_KEY');
   if (insecure.length > 0) {
     console.error(`❌ Refusing to start in production with missing/default secrets: ${insecure.join(', ')}`);
     process.exit(1);

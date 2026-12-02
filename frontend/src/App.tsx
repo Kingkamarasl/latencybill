@@ -18,6 +18,7 @@ import Sessions from '@/pages/Sessions';
 import Invoices from '@/pages/Invoices';
 import Payments from '@/pages/Payments';
 import Vouchers from '@/pages/Vouchers';
+import Bandwidth from '@/pages/Bandwidth';
 import Support from '@/pages/Support';
 import Alerts from '@/pages/Alerts';
 import Reports from '@/pages/Reports';
@@ -61,6 +62,7 @@ export default function App() {
             <Route path="support" element={<Support />} />
             <Route path="alerts" element={<Alerts />} />
             <Route path="reports" element={<Reports />} />
+            <Route path="bandwidth" element={<Bandwidth />} />
             <Route path="settings" element={<Settings />} />
             <Route path="account/security" element={<AccountSecurity />} />
             <Route path="account/team" element={<AccountTeam />} />
