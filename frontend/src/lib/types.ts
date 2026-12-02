@@ -138,6 +138,87 @@ export interface CreateEnrollmentResponse {
   warnings: string[];
 }
 
+// --- Feature 2: NAS detail ---------------------------------------------------
+
+export interface RouterRecord {
+  [key: string]: string | undefined;
+}
+
+export interface DiscoverySource {
+  ok: boolean;
+  error?: string;
+  records: RouterRecord[];
+}
+
+export interface DeviceDiscovery {
+  identity: RouterRecord | null;
+  resource: RouterRecord | null;
+  neighbors: DiscoverySource;
+  capsman: DiscoverySource;
+  bridgeHosts: DiscoverySource;
+  leases: DiscoverySource;
+  arp: DiscoverySource;
+  wireless: DiscoverySource;
+  hotspotActive: DiscoverySource;
+  pppActive: DiscoverySource;
+}
+
+export interface DeviceDetail {
+  device: Device;
+  diagnostics: DeviceDiagnostics;
+  recentTerminalSessions: TerminalSession[];
+  pendingRevertJobs: RevertJob[];
+}
+
+export interface ConfigBackupMeta {
+  id: string;
+  label?: string | null;
+  source: string;
+  size_bytes: number;
+  created_at: string;
+  created_by?: string | null;
+}
+
+export interface ConfigBackup extends ConfigBackupMeta {
+  contents: string;
+}
+
+export interface ConfigDiff {
+  base: string;
+  against: string;
+  method: 'lcs' | 'multiset';
+  oldLines: number;
+  newLines: number;
+  removed: { line: number; text: string }[];
+  added: { line: number; text: string }[];
+}
+
+export interface RevertJob {
+  id: string;
+  reason?: string | null;
+  deadline: string;
+  status: 'pending' | 'confirmed' | 'reverted' | 'failed';
+  created_at?: string;
+  executed_at?: string | null;
+  error_message?: string | null;
+  note?: string;
+}
+
+export interface TerminalSession {
+  id: string;
+  started_by_name?: string | null;
+  started_at: string;
+  ended_at?: string | null;
+  end_reason?: string | null;
+  bytes_to_router?: number;
+  bytes_from_router?: number;
+  recording_path?: string | null;
+}
+
+export type ConfigSectionName =
+  | 'interfaces' | 'addresses' | 'firewall' | 'queues'
+  | 'dhcp' | 'wireguard' | 'wireguardPeers' | 'capsmanConfigs';
+
 export interface Session {
   id: string;
   session_id: string;

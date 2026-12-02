@@ -510,6 +510,65 @@ CREATE INDEX IF NOT EXISTS idx_router_enrollments_status
     ON router_enrollments (status) WHERE status IN ('pending', 'contacted');
 
 -- ============================================================================
+-- NAS DETAIL PAGE (Feature 2)
+-- Config snapshots, web-terminal audit, safe-mode style auto-revert.
+-- Keep in sync with scripts/migrations/003_nas_detail.sql
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS config_backups (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id),
+    device_id UUID NOT NULL REFERENCES mikrotik_devices(id) ON DELETE CASCADE,
+    label VARCHAR(255),
+    source VARCHAR(20) NOT NULL DEFAULT 'manual',   -- manual | pre-change | pre-restore | scheduled
+    contents TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    created_by UUID REFERENCES admins(id),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_config_backups_device
+    ON config_backups (device_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_config_backups_tenant
+    ON config_backups (tenant_id);
+
+CREATE TABLE IF NOT EXISTS terminal_sessions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id),
+    device_id UUID NOT NULL REFERENCES mikrotik_devices(id) ON DELETE CASCADE,
+    started_by UUID REFERENCES admins(id),
+    started_by_name VARCHAR(100),
+    started_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    ended_at TIMESTAMP WITH TIME ZONE,
+    end_reason VARCHAR(30),
+    recording_path TEXT,
+    bytes_to_router BIGINT DEFAULT 0,
+    bytes_from_router BIGINT DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_terminal_sessions_device
+    ON terminal_sessions (device_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_terminal_sessions_tenant
+    ON terminal_sessions (tenant_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS config_revert_jobs (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id),
+    device_id UUID NOT NULL REFERENCES mikrotik_devices(id) ON DELETE CASCADE,
+    backup_id UUID NOT NULL REFERENCES config_backups(id),
+    reason VARCHAR(255),
+    deadline TIMESTAMP WITH TIME ZONE NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',   -- pending | confirmed | reverted | failed
+    created_by UUID REFERENCES admins(id),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    executed_at TIMESTAMP WITH TIME ZONE,
+    error_message TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_config_revert_jobs_pending
+    ON config_revert_jobs (deadline) WHERE status = 'pending';
+
+-- ============================================================================
 -- Upgrade path for EXISTING installations (no-ops on a fresh database)
 -- ============================================================================
 

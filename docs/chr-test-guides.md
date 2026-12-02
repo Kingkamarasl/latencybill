@@ -167,6 +167,92 @@ curl https://billing.example.com/api/adoption/enrollments -H "Authorization: Bea
 
 ---
 
+## F2 — NAS Detail Page (CHR walkthrough)
+
+Prereq: the CHR from F1 is adopted (tunnel up), and the device has
+`api_enabled=true` with working credentials (adoption creates the
+`billing-api` user automatically; for legacy devices set API creds via
+`PATCH /api/devices/:id`). Enable the flag:
+
+```bash
+curl -X PATCH $BASE/api/feature-flags/nas_detail -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"enabled": true}'
+```
+
+On the CHR, make sure the API + SSH services accept the tunnel subnet
+(adoption already binds them to 10.200.0.0/24; for a manual device:
+`/ip service set api address=10.200.0.0/24` and same for `ssh`).
+
+### 1. Overview tab
+- Open **Devices → click the router name**. Health card shows RADIUS-seen
+  time and active sessions; issues/recommendation render when the router is
+  unreachable (stop the CHR to verify the offline path).
+
+### 2. Discovered devices
+- On the CHR create test data:
+  ```
+  /ip pool add name=hs-pool ranges=10.5.10.10-10.5.10.50
+  /ip hotspot add interface=bridge-hotspot address-pool=hs-pool name=hs-test disabled=no
+  /interface bridge host print   # after connecting a client VM
+  ```
+- The Discovered tab must list: neighbors (run a second CHR or enable MNDP on
+  a LAN device), bridge hosts, DHCP leases (`/ip dhcp-server lease print`
+  after a client DHCPs), ARP, hotspot/PPP active. Each source fails
+  independently — a router without CAPsMAN shows "unavailable" for that card
+  only.
+- Kick a hotspot client via the **kick** button → client is de-authenticated
+  on the router (`/ip hotspot active print` no longer lists it).
+
+### 3. Manage tab (guided panels)
+- **Interfaces**: toggle an `ether` port → `/interface ethernet print` shows
+  disabled=yes; toggle back.
+- **IP Addresses (⚠ risky)**: add `10.9.9.1/24` on a spare interface → a
+  pre-change snapshot is taken and a 5-minute revert job arms (amber banner).
+  - Let the deadline pass WITHOUT confirming → the address disappears again
+    (auto-revert) and the job shows `reverted`.
+  - Repeat, then click **Keep change** → address stays, job `confirmed`.
+- **Firewall (⚠ risky)**: add a drop rule, verify auto-revert behaves the same.
+- Whitelist negative tests (expect 400s): unknown section
+  `GET /api/devices/:id/config/secrets`; non-whitelisted attribute
+  `POST .../config/addresses {op:"add", attrs:{"evil":"x"}}`; bad item id
+  `{op:"remove", id:"not-an-id"}`.
+- WireGuard panel must never show `private-key` values.
+
+### 4. Backups & safe mode
+- **Take snapshot** → appears in the list (source=manual). Change something
+  on the router, take another, click **Diff newest vs previous** → changed
+  lines render red/green.
+- **Restore** an older snapshot → confirm dialog explains the 5-minute
+  auto-revert; verify the pre-restore snapshot was auto-created
+  (source=pre-restore) and the revert job arms. Confirm it after checking
+  connectivity.
+- CHR-verify: `/export file=...` + `/file/get contents` chunking on configs
+  larger than ~64KB (add many firewall rules to grow the export).
+
+### 5. Web terminal
+- Click **Web terminal** → xterm opens an SSH shell on the router through the
+  tunnel. Verify:
+  - typing `/system identity print` returns the router identity;
+  - window resize reflows (drag the browser window);
+  - idle close: set `TERMINAL_IDLE_SEC=20` server-side, wait, session closes
+    with `idle-timeout`;
+  - caps: open `TERMINAL_MAX_PER_DEVICE` sessions, the next is refused with a
+    clear message;
+  - audit: **Terminal** tab lists both sessions with byte counters and
+    recording paths; `data/terminal-recordings/<uuid>.jsonl` contains the
+    in/out transcript.
+
+### 6. Router actions
+- **Rename** → router identity changes and the device name updates in the UI.
+- **Check firmware** → reports installed/latest version (CHR shows its channel).
+- **Reboot** (confirm dialog) → CHR reboots, health shows offline, then
+  Accounting-On cleanup closes its sessions and RADIUS liveness returns it
+  online within ~2 min.
+- **Upgrade firmware**: only run on CHR/lab — verify the pre-upgrade snapshot
+  was stored first (it refuses to upgrade if the snapshot fails).
+
+---
+
 ## Known verification gaps (offline tests can't cover these)
 
 | Item | Why | Where checked |
@@ -176,6 +262,11 @@ curl https://billing.example.com/api/adoption/enrollments -H "Authorization: Bea
 | `/tool fetch` POST JSON quoting | `\"` escaping varies by v7 minor | F1 step 3 |
 | NTP `primary-ntp` property name | differs across v7 minors | F1 step 5 (script degrades gracefully with :do/on-error) |
 | Hotspot walled-garden `ip add dst-address` | syntax vs `dst-host` | F1 step 5 with a hotspot client |
+| `/export file=` + `/file/get contents` chunking | >64KB exports may arrive in chunks | F2 step 4 (concatenation implemented, verify on a big config) |
+| `/file/set =contents=` creation of .rsc | text-file create semantics over API | F2 step 4 restore |
+| `/import` partial-failure reporting | trap vs per-line errors varies | F2 step 4 restore |
+| ssh2 against RouterOS SSH | auth method quirks (password vs keyboard-interactive) | F2 step 5 (both paths implemented) |
+| `/interface/wifi` vs `/interface/wireless` | package naming differs by v7 minor | F2 step 2 (automatic fallback implemented) |
 
 If a CHR on a specific v7 minor rejects one of these lines, report the exact
 error — the generator templates are single-purpose strings and easy to adjust

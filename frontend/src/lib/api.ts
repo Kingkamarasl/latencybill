@@ -5,6 +5,9 @@ import {
   type SupportTicket, type NetworkAlert, type BandwidthSnapshot,
   type DeviceHealth, type WireguardOnboarding,
   type RouterEnrollment, type AdoptionChecklist, type CreateEnrollmentResponse,
+  type DeviceDetail, type DeviceDiscovery, type RouterRecord,
+  type ConfigBackupMeta, type ConfigBackup, type ConfigDiff,
+  type RevertJob, type TerminalSession,
 } from './types';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:3000';
@@ -110,6 +113,31 @@ export const revokeEnrollment = (id: string) =>
   api.post<{ enrollment: RouterEnrollment }>(`/api/adoption/enrollments/${id}/revoke`, {});
 export const getRepairScript = (id: string) => api.get<{ script: string; mode: string }>(`/api/devices/${id}/repair-script`);
 export const getUnadoptScript = (id: string) => api.get<{ script: string }>(`/api/devices/${id}/unadopt-script`);
+
+// NAS detail (Feature 2)
+export const getDeviceDetail = (id: string) => api.get<DeviceDetail>(`/api/devices/${id}/detail`);
+export const getDeviceDiscovery = (id: string) => api.get<DeviceDiscovery>(`/api/devices/${id}/discovery`);
+export const runDeviceAction = (id: string, action: string, params?: Record<string, unknown>) =>
+  api.post<Record<string, unknown>>(`/api/devices/${id}/actions`, { action, params });
+export const getConfigSection = (id: string, section: string) =>
+  api.get<{ section: string; records: RouterRecord[] }>(`/api/devices/${id}/config/${section}`);
+export const mutateConfigSection = (
+  id: string, section: string,
+  body: { op: 'add' | 'set' | 'remove'; id?: string; attrs?: Record<string, string | number | boolean>; autoRevertMinutes?: number },
+) => api.post<{ ok: boolean; revertJob?: RevertJob | null }>(`/api/devices/${id}/config/${section}`, body);
+export const listBackups = (id: string) => api.get<ConfigBackupMeta[]>(`/api/devices/${id}/backups`);
+export const takeBackup = (id: string, label?: string) =>
+  api.post<ConfigBackupMeta>(`/api/devices/${id}/backups`, { label });
+export const getBackup = (bid: string) => api.get<ConfigBackup>(`/api/config-backups/${bid}`);
+export const diffBackups = (bid: string, against: string) =>
+  api.get<ConfigDiff>(`/api/config-backups/${bid}/diff`, { params: { against } });
+export const restoreBackup = (bid: string, revertMinutes = 5) =>
+  api.post<{ ok: boolean; importErrors?: string | null; revertJob?: RevertJob | null }>(
+    `/api/config-backups/${bid}/restore`, { revertMinutes });
+export const listRevertJobs = (id: string) => api.get<RevertJob[]>(`/api/devices/${id}/revert-jobs`);
+export const confirmRevertJob = (jid: string) => api.post<{ id: string; status: string }>(`/api/revert-jobs/${jid}/confirm`, {});
+export const revertNow = (jid: string) => api.post<Record<string, unknown>>(`/api/revert-jobs/${jid}/revert-now`, {});
+export const listTerminalSessions = (id: string) => api.get<TerminalSession[]>(`/api/devices/${id}/terminal-sessions`);
 
 // Sessions
 export const listSessions = (params?: { active?: string }) =>

@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   listDevices, pingDevice, getSetupScript, getDeviceHealth,
   generateWireguard,
@@ -35,6 +36,7 @@ function CodeBlock({ text, label }: { text: string; label?: string }) {
 }
 
 export default function Devices() {
+  const navigate = useNavigate();
   const [devices, setDevices] = useState<Device[]>([]);
   const [loading, setLoading] = useState(true);
   const [scriptModal, setScriptModal] = useState<{ script: string; mode: string } | null>(null);
@@ -145,7 +147,13 @@ export default function Devices() {
             ) : devices.map((d) => (
               <tr key={d.id} className="hover:bg-gray-50">
                 <td className="px-6 py-4 font-medium text-gray-900">
-                  {d.name}
+                  <button
+                    onClick={() => navigate(`/devices/${d.id}`)}
+                    className="hover:text-blue-600 hover:underline text-left"
+                    title="Open NAS detail page"
+                  >
+                    {d.name}
+                  </button>
                   {d.wg_enabled && (
                     <span className="ml-2 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-100 text-indigo-700" title="WireGuard tunnel (NAT/CGNAT)">
                       WG {d.wg_tunnel_ip ? `· ${d.wg_tunnel_ip}` : ''}

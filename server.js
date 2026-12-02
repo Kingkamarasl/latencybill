@@ -43,6 +43,8 @@ const SupportService = require('./lib/support-service');
 const FeatureFlags = require('./lib/feature-flags');
 const { EnrollmentService, generateRouterSecret, generateApiPassword, createRateLimiter } = require('./lib/enrollment-service');
 const { generateBootstrap, generateAdoptScript, generateUnadoptScript } = require('./lib/adopt-script-generator');
+const routerosService = require('./lib/routeros-service');
+const { attachTerminalGateway } = require('./lib/terminal-gateway');
 
 // Load MikroTik vendor dictionary for Mikrotik-Rate-Limit (Vendor-Specific)
 radius.add_dictionary(path.join(__dirname, 'dictionary.mikrotik'));
@@ -2375,67 +2377,74 @@ app.get('/api/stats', authenticateToken, requireStaff, async (req, res) => {
 // ===========================================================================
 // DEVICE HEALTH & SETUP SCRIPT
 // ===========================================================================
+/**
+ * Build operator-facing liveness diagnostics for a device row.
+ * Liveness is driven by RADIUS traffic: every auth/acct packet updates
+ * last_seen. A router can be unreachable by ping (NAT/CGNAT) and still be
+ * perfectly healthy — so ping status alone never means "broken".
+ */
+async function buildDeviceDiagnostics(device) {
+  const RADIUS_FRESH_SECONDS = Math.max(300, ACCT_INTERIM_INTERVAL * 5);
+  const now = Date.now();
+  const lastSeen = device.last_seen ? new Date(device.last_seen).getTime() : null;
+  const secondsSinceSeen = lastSeen ? Math.round((now - lastSeen) / 1000) : null;
+  const radiusFresh = secondsSinceSeen !== null && secondsSinceSeen <= RADIUS_FRESH_SECONDS;
+
+  const activeSessions = await pool.query(
+    'SELECT COUNT(*) AS n FROM sessions WHERE device_id = $1 AND is_active = true',
+    [device.id]
+  );
+
+  const issues = [];
+  let recommendation = null;
+
+  if (lastSeen === null) {
+    issues.push('This router has NEVER sent RADIUS traffic to the server.');
+    recommendation = device.wg_enabled
+      ? 'WireGuard tunnel mode: verify the wg-billing interface is up on the router (/interface wireguard print), the server peer was added to your WireGuard server, and `/ping ' + (wireguardService.getConfig().serverTunnelIp) + '` works from the router.'
+      : 'Run the generated setup script on the router, then check: the RADIUS entry points at this server (' + (process.env.SERVER_IP || 'SERVER_IP env') + '), the shared secret matches, and UDP ' + RADIUS_AUTH_PORT + '/' + RADIUS_ACCT_PORT + '/' + COA_PORT + ' is allowed between router and server.';
+  } else if (!radiusFresh) {
+    const mins = Math.round(secondsSinceSeen / 60);
+    issues.push(`No RADIUS traffic for ${mins} minute(s) (last seen ${device.last_seen.toISOString()}).`);
+    recommendation = device.wg_enabled
+      ? 'Tunnel router: check WireGuard handshake on the router (/interface wireguard peers print — "latest handshake" should be < 2 min old) and that persistent-keepalive=25s is set. Then check the router is powered and its uplink is alive.'
+      : 'Check the router is powered on, its internet uplink works, and nothing between router and server blocks UDP ' + RADIUS_AUTH_PORT + '/' + RADIUS_ACCT_PORT + '. If the router is behind NAT/CGNAT, onboard it with a WireGuard tunnel instead.';
+  }
+
+  if (device.status === 'offline' && radiusFresh) {
+    issues.push('Health monitor marked the device offline (ping failed) but RADIUS traffic is current.');
+    recommendation = 'Ping failing while RADIUS works is normal for NAT/CGNAT routers or routers blocking ICMP — trust the RADIUS signal; no action needed.';
+  }
+
+  if (device.api_enabled && device.status === 'offline' && !device.api_username) {
+    issues.push('API monitoring is enabled but no API credentials are set.');
+  }
+
+  return {
+    status: radiusFresh ? 'online' : (device.status || 'unknown'),
+    radiusTrafficFresh: radiusFresh,
+    lastSeen: device.last_seen,
+    secondsSinceSeen,
+    activeSessions: parseInt(activeSessions.rows[0].n, 10),
+    wireguard: {
+      enabled: Boolean(device.wg_enabled),
+      tunnelIp: device.wg_tunnel_ip,
+      onboarded: Boolean(device.wg_public_key && device.wg_tunnel_ip)
+    },
+    issues,
+    recommendation
+  };
+}
+
 app.get('/api/devices/:id/health', authenticateToken, requireStaff, async (req, res) => {
   try {
     const result = await pool.query('SELECT * FROM mikrotik_devices WHERE id = $1 AND tenant_id = $2', [req.params.id, req.tenant.id]);
     if (result.rows.length === 0) return res.status(404).json({ error: 'Device not found' });
     const device = result.rows[0];
 
-    // Liveness is driven by RADIUS traffic: every auth/acct packet updates
-    // last_seen. A router can be unreachable by ping (NAT/CGNAT) and still
-    // be perfectly healthy — so ping status alone never means "broken".
-    const RADIUS_FRESH_SECONDS = Math.max(300, ACCT_INTERIM_INTERVAL * 5);
-    const now = Date.now();
-    const lastSeen = device.last_seen ? new Date(device.last_seen).getTime() : null;
-    const secondsSinceSeen = lastSeen ? Math.round((now - lastSeen) / 1000) : null;
-    const radiusFresh = secondsSinceSeen !== null && secondsSinceSeen <= RADIUS_FRESH_SECONDS;
-
-    const activeSessions = await pool.query(
-      'SELECT COUNT(*) AS n FROM sessions WHERE device_id = $1 AND is_active = true',
-      [device.id]
-    );
-
-    const issues = [];
-    let recommendation = null;
-
-    if (lastSeen === null) {
-      issues.push('This router has NEVER sent RADIUS traffic to the server.');
-      recommendation = device.wg_enabled
-        ? 'WireGuard tunnel mode: verify the wg-billing interface is up on the router (/interface wireguard print), the server peer was added to your WireGuard server, and `/ping ' + (wireguardService.getConfig().serverTunnelIp) + '` works from the router.'
-        : 'Run the generated setup script on the router, then check: the RADIUS entry points at this server (' + (process.env.SERVER_IP || 'SERVER_IP env') + '), the shared secret matches, and UDP ' + RADIUS_AUTH_PORT + '/' + RADIUS_ACCT_PORT + '/' + COA_PORT + ' is allowed between router and server.';
-    } else if (!radiusFresh) {
-      const mins = Math.round(secondsSinceSeen / 60);
-      issues.push(`No RADIUS traffic for ${mins} minute(s) (last seen ${device.last_seen.toISOString()}).`);
-      recommendation = device.wg_enabled
-        ? 'Tunnel router: check WireGuard handshake on the router (/interface wireguard peers print — "latest handshake" should be < 2 min old) and that persistent-keepalive=25s is set. Then check the router is powered and its uplink is alive.'
-        : 'Check the router is powered on, its internet uplink works, and nothing between router and server blocks UDP ' + RADIUS_AUTH_PORT + '/' + RADIUS_ACCT_PORT + '. If the router is behind NAT/CGNAT, onboard it with a WireGuard tunnel instead.';
-    }
-
-    if (device.status === 'offline' && radiusFresh) {
-      issues.push('Health monitor marked the device offline (ping failed) but RADIUS traffic is current.');
-      recommendation = 'Ping failing while RADIUS works is normal for NAT/CGNAT routers or routers blocking ICMP — trust the RADIUS signal; no action needed.';
-    }
-
-    if (device.api_enabled && device.status === 'offline' && !device.api_username) {
-      issues.push('API monitoring is enabled but no API credentials are set.');
-    }
-
     res.json({
       device: sanitizeDevice(device),
-      diagnostics: {
-        status: radiusFresh ? 'online' : (device.status || 'unknown'),
-        radiusTrafficFresh: radiusFresh,
-        lastSeen: device.last_seen,
-        secondsSinceSeen,
-        activeSessions: parseInt(activeSessions.rows[0].n, 10),
-        wireguard: {
-          enabled: Boolean(device.wg_enabled),
-          tunnelIp: device.wg_tunnel_ip,
-          onboarded: Boolean(device.wg_public_key && device.wg_tunnel_ip)
-        },
-        issues,
-        recommendation
-      }
+      diagnostics: await buildDeviceDiagnostics(device)
     });
   } catch (err) {
     console.error(err);
@@ -2487,6 +2496,403 @@ app.get('/api/devices/:id/setup-script', authenticateToken, requireRole('admin')
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Failed to generate setup script' });
+  }
+});
+
+// ===========================================================================
+// NAS DETAIL (Feature 2 — behind the 'nas_detail' feature flag)
+// ===========================================================================
+
+const nasFlag = featureFlags.require('nas_detail');
+
+async function getOwnedDevice(deviceId, tenantId) {
+  const result = await pool.query(
+    'SELECT * FROM mikrotik_devices WHERE id = $1 AND tenant_id = $2',
+    [deviceId, tenantId]
+  );
+  return result.rows[0] || null;
+}
+
+function routerErrorStatus(err) {
+  if (err.code === 'api_not_configured') return 409;
+  if (err.code === 'bad_request') return 400;
+  if (err.code === 'router_error') return 502;
+  return 502; // unreachable routers surface as 502 with the message
+}
+
+async function getOwnedBackup(backupId, tenantId) {
+  const result = await pool.query(
+    'SELECT * FROM config_backups WHERE id = $1 AND tenant_id = $2',
+    [backupId, tenantId]
+  );
+  return result.rows[0] || null;
+}
+
+async function saveSnapshot(device, { label, source, createdBy, tenantId }) {
+  const snap = await routerosService.exportSnapshot(device, 'billing-snap');
+  const result = await pool.query(`
+    INSERT INTO config_backups (tenant_id, device_id, label, source, contents, size_bytes, created_by)
+    VALUES ($1, $2, $3, $4, $5, $6, $7)
+    RETURNING id, label, source, size_bytes, created_at
+  `, [tenantId, device.id, label || null, source, snap.contents, snap.sizeBytes, createdBy || null]);
+  return { meta: result.rows[0], contents: snap.contents };
+}
+
+async function createRevertJob({ tenantId, deviceId, backupId, reason, minutes, createdBy }) {
+  const deadline = new Date(Date.now() + Math.max(1, Math.min(minutes, 120)) * 60000);
+  const result = await pool.query(`
+    INSERT INTO config_revert_jobs (tenant_id, device_id, backup_id, reason, deadline, created_by)
+    VALUES ($1, $2, $3, $4, $5, $6)
+    RETURNING id, deadline, status
+  `, [tenantId, deviceId, backupId, reason || null, deadline, createdBy || null]);
+  return result.rows[0];
+}
+
+// --- Detail + discovery ------------------------------------------------------
+
+app.get('/api/devices/:id/detail', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const device = await getOwnedDevice(req.params.id, req.tenant.id);
+    if (!device) return res.status(404).json({ error: 'Device not found' });
+
+    const [diagnostics, recentTerminals, pendingReverts] = await Promise.all([
+      buildDeviceDiagnostics(device),
+      pool.query(`
+        SELECT id, started_by_name, started_at, ended_at, end_reason, bytes_to_router, bytes_from_router
+        FROM terminal_sessions WHERE device_id = $1 ORDER BY started_at DESC LIMIT 10
+      `, [device.id]),
+      pool.query(`
+        SELECT id, reason, deadline, status FROM config_revert_jobs
+        WHERE device_id = $1 AND status = 'pending' ORDER BY deadline ASC
+      `, [device.id])
+    ]);
+
+    res.json({
+      device: sanitizeDevice(device),
+      diagnostics,
+      recentTerminalSessions: recentTerminals.rows,
+      pendingRevertJobs: pendingReverts.rows
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to load device detail' });
+  }
+});
+
+app.get('/api/devices/:id/discovery', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const device = await getOwnedDevice(req.params.id, req.tenant.id);
+    if (!device) return res.status(404).json({ error: 'Device not found' });
+    const discovery = await routerosService.discover(device);
+    res.json(discovery);
+  } catch (err) {
+    res.status(routerErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+// --- Actions -----------------------------------------------------------------
+
+app.post('/api/devices/:id/actions', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  try {
+    const device = await getOwnedDevice(req.params.id, req.tenant.id);
+    if (!device) return res.status(404).json({ error: 'Device not found' });
+
+    const { action, params } = req.body || {};
+
+    // Firmware install is irreversible on the router — snapshot first
+    if (action === 'installUpgrade' && params && params.confirm === true) {
+      try {
+        await saveSnapshot(device, { label: 'pre-upgrade', source: 'pre-change', createdBy: req.user.id, tenantId: req.tenant.id });
+      } catch (snapErr) {
+        return res.status(409).json({ error: 'Pre-upgrade snapshot failed, upgrade refused: ' + snapErr.message });
+      }
+    }
+
+    const result = await routerosService.runAction(device, action, params || {});
+
+    if (action === 'rename' && result.ok) {
+      await pool.query('UPDATE mikrotik_devices SET name = $1, updated_at = NOW() WHERE id = $2', [result.name, device.id]);
+    }
+
+    res.json(result);
+  } catch (err) {
+    res.status(routerErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+// --- Guided config panels (whitelisted sections) ------------------------------
+
+app.get('/api/devices/:id/config/:section', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const device = await getOwnedDevice(req.params.id, req.tenant.id);
+    if (!device) return res.status(404).json({ error: 'Device not found' });
+    const records = await routerosService.listConfigSection(device, req.params.section);
+    res.json({ section: req.params.section, records });
+  } catch (err) {
+    res.status(routerErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  try {
+    const device = await getOwnedDevice(req.params.id, req.tenant.id);
+    if (!device) return res.status(404).json({ error: 'Device not found' });
+
+    const { op, id, attrs, autoRevertMinutes } = req.body || {};
+    const sectionDef = routerosService.CONFIG_SECTIONS[req.params.section];
+    if (!sectionDef) return res.status(400).json({ error: `Unknown config section '${req.params.section}'` });
+
+    // Safe-mode style protection: risky sections get a pre-change snapshot and
+    // an auto-revert deadline unless the caller explicitly opts out (0).
+    const wantsRevert = autoRevertMinutes === undefined
+      ? Boolean(sectionDef.risky)
+      : Number(autoRevertMinutes) > 0;
+    const revertMinutes = autoRevertMinutes === undefined ? 5 : Number(autoRevertMinutes);
+
+    let preChangeBackup = null;
+    let revertJob = null;
+    if (wantsRevert) {
+      try {
+        preChangeBackup = await saveSnapshot(device, {
+          label: `pre-change:${req.params.section}:${op}`,
+          source: 'pre-change', createdBy: req.user.id, tenantId: req.tenant.id
+        });
+      } catch (snapErr) {
+        return res.status(409).json({ error: 'Pre-change snapshot failed, change refused (safe mode): ' + snapErr.message });
+      }
+    }
+
+    let result;
+    try {
+      result = await routerosService.mutateConfigSection(device, req.params.section, { op, id, attrs });
+    } catch (err) {
+      // The change failed — don't leave a pointless revert job armed
+      if (preChangeBackup) {
+        await pool.query('DELETE FROM config_revert_jobs WHERE backup_id = $1 AND status = $2', [preChangeBackup.meta.id, 'pending']);
+      }
+      throw err;
+    }
+
+    if (preChangeBackup) {
+      revertJob = await createRevertJob({
+        tenantId: req.tenant.id, deviceId: device.id, backupId: preChangeBackup.meta.id,
+        reason: `${req.params.section}/${op} change`, minutes: revertMinutes, createdBy: req.user.id
+      });
+    }
+
+    res.json({ ...result, revertJob });
+  } catch (err) {
+    res.status(routerErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+// --- Config backups, diff, restore --------------------------------------------
+
+app.get('/api/devices/:id/backups', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const device = await getOwnedDevice(req.params.id, req.tenant.id);
+    if (!device) return res.status(404).json({ error: 'Device not found' });
+    const result = await pool.query(`
+      SELECT id, label, source, size_bytes, created_at, created_by
+      FROM config_backups WHERE device_id = $1 AND tenant_id = $2
+      ORDER BY created_at DESC LIMIT 100
+    `, [device.id, req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to list backups' });
+  }
+});
+
+app.post('/api/devices/:id/backups', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  try {
+    const device = await getOwnedDevice(req.params.id, req.tenant.id);
+    if (!device) return res.status(404).json({ error: 'Device not found' });
+    const { label } = req.body || {};
+    const { meta } = await saveSnapshot(device, { label, source: 'manual', createdBy: req.user.id, tenantId: req.tenant.id });
+    res.status(201).json(meta);
+  } catch (err) {
+    res.status(routerErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+app.get('/api/config-backups/:bid', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const backup = await getOwnedBackup(req.params.bid, req.tenant.id);
+    if (!backup) return res.status(404).json({ error: 'Backup not found' });
+    res.json({
+      id: backup.id, label: backup.label, source: backup.source,
+      size_bytes: backup.size_bytes, created_at: backup.created_at,
+      contents: backup.contents
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch backup' });
+  }
+});
+
+app.get('/api/config-backups/:bid/diff', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const againstId = req.query.against;
+    if (!againstId) return res.status(400).json({ error: 'against=<backupId> query param required' });
+    const [a, b] = await Promise.all([
+      getOwnedBackup(req.params.bid, req.tenant.id),
+      getOwnedBackup(againstId, req.tenant.id)
+    ]);
+    if (!a || !b) return res.status(404).json({ error: 'One or both backups not found' });
+    if (String(a.device_id) !== String(b.device_id)) {
+      return res.status(400).json({ error: 'Backups belong to different devices' });
+    }
+    const diff = routerosService.diffConfigs(a.contents, b.contents);
+    res.json({ base: a.id, against: b.id, ...diff });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Diff failed' });
+  }
+});
+
+app.post('/api/config-backups/:bid/restore', authenticateToken, requireRole('admin'), nasFlag, async (req, res) => {
+  try {
+    const backup = await getOwnedBackup(req.params.bid, req.tenant.id);
+    if (!backup) return res.status(404).json({ error: 'Backup not found' });
+    const device = await getOwnedDevice(backup.device_id, req.tenant.id);
+    if (!device) return res.status(404).json({ error: 'Device not found' });
+
+    // Safe mode: snapshot the CURRENT config first and arm an auto-revert to
+    // it, so a restore that breaks connectivity rolls itself back.
+    const revertMinutes = req.body && req.body.revertMinutes !== undefined ? Number(req.body.revertMinutes) : 5;
+    let preRestore = null;
+    let revertJob = null;
+    if (revertMinutes > 0) {
+      preRestore = await saveSnapshot(device, {
+        label: 'pre-restore', source: 'pre-restore', createdBy: req.user.id, tenantId: req.tenant.id
+      });
+    }
+
+    const result = await routerosService.importSnapshot(device, backup.contents);
+
+    if (preRestore) {
+      revertJob = await createRevertJob({
+        tenantId: req.tenant.id, deviceId: device.id, backupId: preRestore.meta.id,
+        reason: `restore of backup ${backup.id}`, minutes: revertMinutes, createdBy: req.user.id
+      });
+    }
+
+    res.json({
+      ok: result.ok,
+      importErrors: result.importErrors,
+      revertJob: revertJob
+        ? { ...revertJob, note: `Config rolls back automatically at ${revertJob.deadline.toISOString()} unless confirmed` }
+        : null
+    });
+  } catch (err) {
+    res.status(routerErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+// --- Revert jobs ----------------------------------------------------------------
+
+app.get('/api/devices/:id/revert-jobs', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const device = await getOwnedDevice(req.params.id, req.tenant.id);
+    if (!device) return res.status(404).json({ error: 'Device not found' });
+    const result = await pool.query(`
+      SELECT id, reason, deadline, status, created_at, executed_at, error_message
+      FROM config_revert_jobs WHERE device_id = $1 AND tenant_id = $2
+      ORDER BY created_at DESC LIMIT 50
+    `, [device.id, req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to list revert jobs' });
+  }
+});
+
+app.post('/api/revert-jobs/:jid/confirm', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      UPDATE config_revert_jobs SET status = 'confirmed', executed_at = NOW()
+      WHERE id = $1 AND tenant_id = $2 AND status = 'pending'
+      RETURNING id, status
+    `, [req.params.jid, req.tenant.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Pending revert job not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to confirm revert job' });
+  }
+});
+
+app.post('/api/revert-jobs/:jid/revert-now', authenticateToken, requireRole('admin'), nasFlag, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT * FROM config_revert_jobs
+      WHERE id = $1 AND tenant_id = $2 AND status = 'pending'
+    `, [req.params.jid, req.tenant.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Pending revert job not found' });
+    const outcome = await executeRevertJob(result.rows[0]);
+    res.json(outcome);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Revert failed: ' + err.message });
+  }
+});
+
+async function executeRevertJob(job) {
+  try {
+    const deviceResult = await pool.query('SELECT * FROM mikrotik_devices WHERE id = $1', [job.device_id]);
+    const backupResult = await pool.query('SELECT contents FROM config_backups WHERE id = $1', [job.backup_id]);
+    if (deviceResult.rows.length === 0 || backupResult.rows.length === 0) {
+      throw new Error('device or backup row missing');
+    }
+    const result = await routerosService.importSnapshot(deviceResult.rows[0], backupResult.rows[0].contents);
+    await pool.query(
+      `UPDATE config_revert_jobs SET status = 'reverted', executed_at = NOW(), error_message = $1 WHERE id = $2`,
+      [result.ok ? null : result.importErrors, job.id]
+    );
+    return { id: job.id, status: 'reverted', ok: result.ok, importErrors: result.importErrors };
+  } catch (err) {
+    await pool.query(
+      `UPDATE config_revert_jobs SET status = 'failed', executed_at = NOW(), error_message = $1 WHERE id = $2`,
+      [err.message, job.id]
+    ).catch(() => {});
+    return { id: job.id, status: 'failed', error: err.message };
+  }
+}
+
+/** Sweeper: auto-revert risky changes whose confirmation deadline passed. */
+async function runDueRevertJobs() {
+  try {
+    const due = await pool.query(
+      `SELECT * FROM config_revert_jobs WHERE status = 'pending' AND deadline <= NOW() ORDER BY deadline ASC LIMIT 10`
+    );
+    for (const job of due.rows) {
+      const outcome = await executeRevertJob(job);
+      console.log(`↩️  Auto-revert ${outcome.status} for job ${job.id}${outcome.error ? ': ' + outcome.error : ''}`);
+    }
+    return due.rowCount;
+  } catch (err) {
+    // Table may not exist yet (pre-migration) — stay quiet but log once
+    if (err.code !== '42P01') console.error('⚠️ Revert sweeper error:', err.message);
+    return 0;
+  }
+}
+
+// --- Terminal session audit ------------------------------------------------------
+
+app.get('/api/devices/:id/terminal-sessions', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const device = await getOwnedDevice(req.params.id, req.tenant.id);
+    if (!device) return res.status(404).json({ error: 'Device not found' });
+    const result = await pool.query(`
+      SELECT id, started_by_name, started_at, ended_at, end_reason, bytes_to_router, bytes_from_router, recording_path
+      FROM terminal_sessions WHERE device_id = $1 AND tenant_id = $2
+      ORDER BY started_at DESC LIMIT 100
+    `, [device.id, req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to list terminal sessions' });
   }
 });
 
@@ -2899,6 +3305,36 @@ async function start() {
     httpServer = app.listen(PORT, () => {
       console.log(`🚀 HTTP API listening on http://localhost:${PORT}`);
     });
+
+    // Web terminal gateway (WebSocket upgrade on /api/terminal, SSH bridge)
+    terminalGateway = attachTerminalGateway(httpServer, {
+      authenticate: (token) => {
+        try { return jwt.verify(token, JWT_SECRET); } catch (_) { return null; }
+      },
+      loadDevice: async (deviceId, claims) => {
+        if (!deviceId) return null;
+        const result = await pool.query('SELECT * FROM mikrotik_devices WHERE id = $1', [deviceId]);
+        const device = result.rows[0];
+        if (!device) return null;
+        // Tenant isolation: scoped users only reach their own tenant's routers
+        if (claims.tenant_id && String(device.tenant_id) !== String(claims.tenant_id)) return null;
+        return device;
+      },
+      pool,
+      logAudit: ({ deviceId, tenantId, user, sessionId, event, reason }) => {
+        pool.query(`
+          INSERT INTO audit_log (actor_type, actor_username, action, entity_type, entity_id, tenant_id, new_values)
+          VALUES ('admin', $1, $2, 'terminal', $3, $4, $5)
+        `, [user || null, event, deviceId, tenantId || null, JSON.stringify({ sessionId, reason })]).catch(() => {});
+      }
+    });
+    console.log('⌨️  Web terminal gateway attached on ws://…/api/terminal');
+
+    // Safe-mode revert sweeper: auto-rolls-back risky config changes whose
+    // confirmation deadline passed (runs every 60s, also once at startup)
+    runDueRevertJobs();
+    revertSweeper = setInterval(runDueRevertJobs, 60000);
+    if (revertSweeper.unref) revertSweeper.unref();
   } catch (err) {
     console.error('❌ Failed to start:', err.message);
     process.exit(1);
@@ -2906,12 +3342,18 @@ async function start() {
 }
 
 let httpServer = null;
+let terminalGateway = null;
+let revertSweeper = null;
 
 start();
 
 // Graceful shutdown
 async function shutdown() {
   console.log('Shutting down...');
+  if (revertSweeper) clearInterval(revertSweeper);
+  if (terminalGateway) {
+    try { terminalGateway.closeAll('shutdown'); } catch (_) {}
+  }
   authServer.close();
   acctServer.close();
   closeCoaSocket();

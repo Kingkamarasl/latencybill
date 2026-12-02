@@ -5,6 +5,7 @@ import Dashboard from '@/pages/Dashboard';
 import Customers from '@/pages/Customers';
 import Plans from '@/pages/Plans';
 import Devices from '@/pages/Devices';
+import DeviceDetail from '@/pages/DeviceDetail';
 import Adoption from '@/pages/Adoption';
 import Sessions from '@/pages/Sessions';
 import Invoices from '@/pages/Invoices';
@@ -37,6 +38,7 @@ export default function App() {
           <Route path="customers" element={<Customers />} />
           <Route path="plans" element={<Plans />} />
           <Route path="devices" element={<Devices />} />
+          <Route path="devices/:id" element={<DeviceDetail />} />
           <Route path="adoption" element={<Adoption />} />
           <Route path="sessions" element={<Sessions />} />
           <Route path="invoices" element={<Invoices />} />
