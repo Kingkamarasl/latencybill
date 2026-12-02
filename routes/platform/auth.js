@@ -20,12 +20,14 @@
 
 const express = require('express');
 const {
-  adminSessionCookies, clearAdminCookies, adminCsrfOk,
+  adminSessionCookies, clearAdminCookies,
   httpError
 } = require('../../lib/platform-auth');
 const { createRateLimiter } = require('../../lib/enrollment-service');
+const { makePlatformGuards } = require('./guards');
+const { registerPlatformAuditRoutes } = require('./audit');
 
-function createPlatformAdminRouter({ authService, rbac, featureFlags, config }) {
+function createPlatformAdminRouter({ authService, rbac, featureFlags, config, auditService = null }) {
   const router = express.Router();
 
   const loginLimiter = createRateLimiter({ windowMs: 900000, max: 20, message: 'Too many login attempts — try again later' });
@@ -35,6 +37,9 @@ function createPlatformAdminRouter({ authService, rbac, featureFlags, config }) 
   router.use(featureFlags.require('platform_admin'));
 
   const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+  const guards = makePlatformGuards({ authService, rbac });
+  const { requireStaffSession, requirePerm } = guards;
 
   function setCookies(res, result) {
     res.setHeader('Set-Cookie', adminSessionCookies({
@@ -47,36 +52,6 @@ function createPlatformAdminRouter({ authService, rbac, featureFlags, config }) 
 
   function clearCookies(res) {
     res.setHeader('Set-Cookie', clearAdminCookies({ secure: config.cookieSecure }));
-  }
-
-  /** Admin-session auth; attaches req.staff / req.staffSessionId. CSRF for mutations. */
-  async function requireStaffSession(req, res, next) {
-    try {
-      const session = await authService.resolveStaffSession(req);
-      if (!session) return res.status(401).json({ error: 'Staff authentication required' });
-      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !adminCsrfOk(req)) {
-        return res.status(403).json({ error: 'CSRF token missing or invalid' });
-      }
-      req.staff = session.staff;
-      req.staffSessionId = session.sessionId;
-      req.staffSessionExpiresAt = session.expiresAt;
-      // Expose for the shared audit middleware's actor detection.
-      req.user = req.user || {
-        id: session.staff.id, username: session.staff.email,
-        role: 'platform_staff', actorType: 'platform_staff'
-      };
-      next();
-    } catch (err) { next(err); }
-  }
-
-  /** Granular permission gate — ALL listed permissions must be held. */
-  function requirePerm(...perms) {
-    return wrap(async (req, res, next) => {
-      if (!(await rbac.can(req.staff.id, perms))) {
-        return res.status(403).json({ error: 'Missing required permission', required: perms });
-      }
-      next();
-    });
   }
 
   // --- pre-auth (rate-limited) -------------------------------------------------
@@ -148,19 +123,19 @@ function createPlatformAdminRouter({ authService, rbac, featureFlags, config }) 
   }));
 
   router.patch('/staff/:id', mutationLimiter, requireStaffSession, requirePerm('staff.manage'), wrap(async (req, res) => {
-    const { fullName, status, ipAllowlist, roleIds } = req.body || {};
+    const { fullName, status, ipAllowlist, roleIds, reason } = req.body || {};
     const staff = await authService.updateStaff({
       staffId: req.params.id, actorStaffId: req.staff.id,
-      fullName, status, ipAllowlist, roleIds, req
+      fullName, status, ipAllowlist, roleIds, reason, req
     });
     if (roleIds !== undefined) rbac.invalidate(req.params.id);
     res.json({ staff });
   }));
 
   router.post('/staff/:id/password', mutationLimiter, requireStaffSession, requirePerm('staff.manage'), wrap(async (req, res) => {
-    const { newPassword } = req.body || {};
+    const { newPassword, reason } = req.body || {};
     res.json(await authService.changePassword({
-      staffId: req.params.id, newPassword, actorStaffId: req.staff.id, req
+      staffId: req.params.id, newPassword, actorStaffId: req.staff.id, reason, req
     }));
   }));
 
@@ -192,6 +167,11 @@ function createPlatformAdminRouter({ authService, rbac, featureFlags, config }) 
     if (!Array.isArray(roleIds)) throw httpError(400, 'roleIds must be an array');
     res.json(await rbac.assignRoles(req.params.id, roleIds, req.staff.id));
   }));
+
+  // --- audit trail (stage 2): /audit, /audit/export, /audit/verify --------------------
+  if (auditService) {
+    registerPlatformAuditRoutes(router, { auditService, guards });
+  }
 
   // --- errors -------------------------------------------------------------------------
   // eslint-disable-next-line no-unused-vars

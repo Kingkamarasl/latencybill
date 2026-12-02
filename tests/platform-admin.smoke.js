@@ -293,9 +293,7 @@ function makeService(overrides = {}) {
   const config = { ...CONFIG, ...(overrides.config || {}) };
   const service = new PlatformAuthService({
     pool, config,
-    audit: async (actorType, actorId, action, entityType, entityId, tenantId, req) => {
-      audits.push({ actorType, actorId, action, entityType, entityId });
-    }
+    audit: async (entry) => { audits.push(entry); }
   });
   const rbac = new RbacService(pool, { cacheTtlMs: 30000 });
   return { db, pool, audits, service, rbac, config };

@@ -47,6 +47,7 @@ export default function Layout() {
         <NavLink to="/" end>Dashboard</NavLink>
         <NavLink to="/staff">Staff</NavLink>
         <NavLink to="/roles">Roles</NavLink>
+        {me?.permissions.includes('audit.view') && <NavLink to="/audit">Audit</NavLink>}
         <span className="right">
           <span className="muted">{me?.staff.email}</span>
           <button onClick={() => void logout()}>Log out</button>

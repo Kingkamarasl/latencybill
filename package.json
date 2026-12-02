@@ -14,7 +14,7 @@
     "wg-init": "node scripts/wg-server-init.js",
     "keygen": "node -p \"require('crypto').randomBytes(32).toString('hex')\"",
     "encrypt-creds": "node scripts/encrypt-credentials.js",
-    "test": "node tests/radius.smoke.js && node tests/unit.smoke.js && node tests/coa.smoke.js && node tests/onboarding.smoke.js && node tests/crypto.smoke.js && node tests/mikrotik-api.smoke.js && node tests/feature-flags.smoke.js && node tests/adoption.smoke.js && node tests/nas-detail.smoke.js && node tests/auth-v2.smoke.js && node tests/wallet.smoke.js && node tests/platform-admin.smoke.js"
+    "test": "node tests/radius.smoke.js && node tests/unit.smoke.js && node tests/coa.smoke.js && node tests/onboarding.smoke.js && node tests/crypto.smoke.js && node tests/mikrotik-api.smoke.js && node tests/feature-flags.smoke.js && node tests/adoption.smoke.js && node tests/nas-detail.smoke.js && node tests/auth-v2.smoke.js && node tests/wallet.smoke.js && node tests/platform-admin.smoke.js && node tests/platform-audit.smoke.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -29,8 +29,10 @@
     "pg": "^8.11.3",
     "radius": "^1.1.4",
     "ssh2": "^1.17.0",
+    "swagger-ui-express": "^5.0.1",
     "twilio": "^5.3.0",
     "uuid": "^9.0.1",
-    "ws": "^8.23.1"
+    "ws": "^8.23.1",
+    "yaml": "^2.9.1"
   }
 }

@@ -47,6 +47,12 @@ const { EnrollmentService, generateRouterSecret, generateApiPassword, createRate
 const { generateBootstrap, generateAdoptScript, generateUnadoptScript } = require('./lib/adopt-script-generator');
 const routerosService = require('./lib/routeros-service');
 const { attachTerminalGateway } = require('./lib/terminal-gateway');
+const swaggerUi = require('swagger-ui-express');
+const yaml = require('yaml');
+const fs = require('fs');
+
+// Load OpenAPI spec
+const swaggerDocument = yaml.parse(fs.readFileSync(path.join(__dirname, 'openapi.yaml'), 'utf8'));
 
 // Load MikroTik vendor dictionary for Mikrotik-Rate-Limit (Vendor-Specific)
 radius.add_dictionary(path.join(__dirname, 'dictionary.mikrotik'));
@@ -174,6 +180,20 @@ app.use('/api', async (req, res, next) => {
 app.use('/api', auditMiddleware(pool));
 
 // ---------------------------------------------------------------------------
+// OpenAPI / Swagger UI documentation
+// ---------------------------------------------------------------------------
+app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument, {
+  explorer: true,
+  customCss: '.swagger-ui .topbar { display: none }',
+  customSiteTitle: 'MikroTik Billing API',
+}));
+app.get('/api-docs.json', (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  res.send(swaggerDocument);
+});
+console.log('📖 OpenAPI docs: http://localhost:' + PORT + '/api-docs');
+
+// ---------------------------------------------------------------------------
 // Auth middleware (JWT)
 // ---------------------------------------------------------------------------
 function authenticateToken(req, res, next) {
@@ -236,26 +256,40 @@ console.log('🔑 Auth V2 (signup/cookie sessions): mounted (flag: tenant_signup
 // here and admin cookies are meaningless on tenant routes.
 // ---------------------------------------------------------------------------
 const { PlatformAuthService, platformCfg } = require('./lib/platform-auth');
+const { PlatformAuditService } = require('./lib/platform-audit');
 const { RbacService } = require('./lib/rbac');
 const { createPlatformAdminRouter } = require('./routes/platform/auth');
 
 const platformConfig = platformCfg();
+const platformAuditService = new PlatformAuditService(pool);
 const platformAuthService = new PlatformAuthService({
   pool,
   config: platformConfig,
-  audit: async (actorType, actorId, action, entityType, entityId, tenantId, req) => {
-    await auditLogger.log({
-      actorType, actorId, actorUsername: null, action, entityType, entityId, tenantId,
+  // Platform-realm actions go to the append-only hash-chained platform_audit_log
+  // (migration 006) — NOT the tenant audit_log.
+  audit: async (entry) => {
+    const req = entry.req;
+    await platformAuditService.log({
+      actorType: 'platform_staff',
+      actorId: entry.actorId,
+      actorEmail: entry.actorEmail,
+      action: entry.action,
+      entityType: entry.entityType,
+      entityId: entry.entityId,
+      reason: entry.reason,
+      before: entry.before,
+      after: entry.after,
       ipAddress: req ? authClientIp(req) : null,
-      userAgent: req && req.get ? req.get('User-Agent') : null
+      userAgent: req && req.get ? req.get('User-Agent') : (req && req.headers ? req.headers['user-agent'] || null : null)
     });
   }
 });
 const rbacService = new RbacService(pool);
 app.use('/api/platform', createPlatformAdminRouter({
-  authService: platformAuthService, rbac: rbacService, featureFlags, config: platformConfig
+  authService: platformAuthService, rbac: rbacService, featureFlags,
+  config: platformConfig, auditService: platformAuditService
 }));
-console.log('🛡️ Platform Admin (staff realm + RBAC): mounted (flag: platform_admin)');
+console.log('🛡️ Platform Admin (staff realm + RBAC + audit trail): mounted (flag: platform_admin)');
 
 // ===========================================================================
 app.post('/api/auth/login', async (req, res) => {
