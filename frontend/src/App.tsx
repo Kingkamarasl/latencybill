@@ -25,27 +25,21 @@ import Reports from '@/pages/Reports';
 import Settings from '@/pages/Settings';
 import { getAuth } from '@/lib/api';
 
-// Routes reachable without a session (signup funnel + legacy login).
-function PublicRoutes() {
-  return (
-    <>
-      <Route path="/login" element={<Login />} />
-      <Route path="/signup" element={<Signup />} />
-      <Route path="/verify-email" element={<VerifyEmail />} />
-      <Route path="/forgot-password" element={<ForgotPassword />} />
-      <Route path="/reset-password" element={<ResetPassword />} />
-      <Route path="/accept-invite" element={<AcceptInvite />} />
-    </>
-  );
-}
-
 export default function App() {
   const auth = getAuth();
 
   return (
     <BrowserRouter>
       <Routes>
-        <PublicRoutes />
+        {/* Public routes (no auth required) */}
+        <Route path="/login" element={<Login />} />
+        <Route path="/signup" element={<Signup />} />
+        <Route path="/verify-email" element={<VerifyEmail />} />
+        <Route path="/forgot-password" element={<ForgotPassword />} />
+        <Route path="/reset-password" element={<ResetPassword />} />
+        <Route path="/accept-invite" element={<AcceptInvite />} />
+
+        {/* Protected routes */}
         {auth && (
           <Route element={<Layout />}>
             <Route path="dashboard" element={<Dashboard />} />
@@ -69,6 +63,8 @@ export default function App() {
             <Route path="/" element={<Navigate to="/dashboard" replace />} />
           </Route>
         )}
+
+        {/* Catch-all redirect */}
         <Route path="*" element={<Navigate to={auth ? '/dashboard' : '/login'} replace />} />
       </Routes>
     </BrowserRouter>
