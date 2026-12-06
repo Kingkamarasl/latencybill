@@ -8,6 +8,8 @@ coverage/
 .qwen/
 dist/
 frontend/dist/
+admin-frontend/dist/
+admin-frontend/tenant-dist/
 data/
 *.backup
 *.rsc
