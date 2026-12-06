@@ -1,4 +1,7 @@
 -- Create test admin account for /cpanel testing
+-- Also adds missing mfa_enabled_at column expected by the platform auth code
+ALTER TABLE platform_staff ADD COLUMN IF NOT EXISTS mfa_enabled_at TIMESTAMPTZ;
+
 DO $$
 DECLARE
     v_staff_id UUID;
