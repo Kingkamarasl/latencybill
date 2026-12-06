@@ -49,6 +49,10 @@ export default function Layout() {
         <NavLink to="/staff">Staff</NavLink>
         <NavLink to="/roles">Roles</NavLink>
         {me?.permissions.includes('audit.view') && <NavLink to="/audit">Audit</NavLink>}
+        {me?.permissions.includes('fleet.view') && <NavLink to="/devices">Devices</NavLink>}
+        {me?.permissions.includes('fleet.view') && <NavLink to="/alerts">Alerts</NavLink>}
+        {me?.permissions.includes('support.view') && <NavLink to="/support">Support</NavLink>}
+        {me?.permissions.includes('flags.manage') && <NavLink to="/feature-flags">Feature Flags</NavLink>}
         <span className="right">
           <span className="muted">{me?.staff.email}</span>
           <button onClick={() => void logout()}>Log out</button>

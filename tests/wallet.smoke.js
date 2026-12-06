@@ -69,7 +69,7 @@ function findQuery(queries, pattern) {
     check('expiry anchored at GREATEST(expiry, NOW()) - paid days preserved',
       expiry && /GREATEST\(COALESCE\(expiry_date, NOW\(\)\), NOW\(\)\)/.test(expiry.sql));
     check('expiry extended by cycle interval parameter',
-      expiry && /\+ interval \$1/.test(expiry.sql) && expiry.params[0] === '1 day');
+      expiry && /\+ \$1::interval/.test(expiry.sql) && expiry.params[0] === '1 day');
     check('expiry update targets the customer', expiry && expiry.params[1] === 'cust-1');
 
     const tx = findQuery(pool.clientQueries, /INSERT INTO wallet_transactions/);

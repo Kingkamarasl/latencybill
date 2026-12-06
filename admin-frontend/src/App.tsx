@@ -2,6 +2,11 @@ import { Navigate, Route, Routes } from 'react-router-dom';
 import Layout from './components/Layout';
 import Audit from './pages/Audit';
 import Dashboard from './pages/Dashboard';
+import Devices from './pages/Devices';
+import Alerts from './pages/Alerts';
+import Bandwidth from './pages/Bandwidth';
+import Support from './pages/Support';
+import FeatureFlags from './pages/FeatureFlags';
 import Login from './pages/Login';
 import Roles from './pages/Roles';
 import Staff from './pages/Staff';
@@ -19,6 +24,11 @@ export default function App() {
         <Route path="staff" element={<Staff />} />
         <Route path="roles" element={<Roles />} />
         <Route path="audit" element={<Audit />} />
+        <Route path="devices" element={<Devices />} />
+        <Route path="alerts" element={<Alerts />} />
+        <Route path="bandwidth" element={<Bandwidth />} />
+        <Route path="support" element={<Support />} />
+        <Route path="feature-flags" element={<FeatureFlags />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

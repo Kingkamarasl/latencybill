@@ -9,7 +9,7 @@ export default function AcceptInvite() {
   const token = params.get('token') || '';
   const navigate = useNavigate();
   const [info, setInfo] = useState<{ email: string; role: string; tenantName: string } | null>(null);
-  const [loadError, setLoadError] = useState('');
+  const [loadError, setLoadError] = useState(token ? '' : 'Missing invite token.');
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -18,7 +18,6 @@ export default function AcceptInvite() {
 
   useEffect(() => {
     if (!token) {
-      setLoadError('Missing invite token.');
       return;
     }
     v2InviteInfo(token)

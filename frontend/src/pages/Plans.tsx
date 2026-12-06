@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { listPlans, createPlan } from '@/lib/api';
 import { type Plan } from '@/lib/types';
-import { Plus, RefreshCw } from 'lucide-react';
+import { Plus } from 'lucide-react';
 
 export default function Plans() {
   const [plans, setPlans] = useState<Plan[]>([]);
@@ -17,7 +17,7 @@ export default function Plans() {
     loadPlans();
   }, []);
 
-  const loadPlans = async () => {
+  async function loadPlans() {
     try {
       const res = await listPlans();
       setPlans(res.data);
@@ -26,7 +26,7 @@ export default function Plans() {
     } finally {
       setLoading(false);
     }
-  };
+  }
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();

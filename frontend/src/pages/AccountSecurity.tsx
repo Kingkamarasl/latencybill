@@ -35,7 +35,11 @@ export default function AccountSecurity() {
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    // Load data from the server; setters run after the asynchronous request resolves.
+    // oxlint-disable-next-line react/set-state-in-effect
+    load();
+  }, [load]);
 
   const flash = (msg: string) => { setMessage(msg); setError(''); };
   const flashErr = (err: any, fallback: string) => {

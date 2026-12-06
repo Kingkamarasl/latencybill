@@ -160,7 +160,6 @@ export default function Reports() {
               <p className="text-gray-500 text-center py-4">No data</p>
             ) : (
               churn.map((c) => {
-                const color = c.status === 'active' ? 'text-green-600' : c.status === 'suspended' ? 'text-red-600' : 'text-gray-600';
                 return (
                   <div key={c.status} className="flex items-center justify-between py-2 border-b border-gray-100">
                     <span className="text-sm text-gray-600 capitalize">{c.status}</span>

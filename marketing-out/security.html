@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Security — MikroTik Billing</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <nav class="navbar">
+    <div class="nav-container">
+      <div class="nav-brand">MikroTik Billing</div>
+      <div class="nav-links">
+        <a href="/">Home</a>
+        <a href="#features">Features</a>
+        <a href="#pricing">Pricing</a>
+        <a href="/signup">Sign up</a>
+      </div>
+      <a href="/signup" class="btn-primary">Get started</a>
+    </div>
+  </nav>
+
+  <div class="page-container">
+    <h1>Security</h1>
+    <p>Security is foundational to our billing platform.</p>
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 24px; margin-top: 40px;">
+      <div style="background: white; padding: 32px; border-radius: 12px; border: 1px solid var(--gray-100);">
+        <h3 style="font-size: 1.25rem; font-weight: 700; color: var(--dark); margin-bottom: 12px;">Encrypted at Rest</h3>
+        <p style="color: var(--gray-600); font-size: 0.95rem;">All customer credentials and router secrets are encrypted with AES-256-GCM.</p>
+      </div>
+      <div style="background: white; padding: 32px; border-radius: 12px; border: 1px solid var(--gray-100);">
+        <h3 style="font-size: 1.25rem; font-weight: 700; color: var(--dark); margin-bottom: 12px;">JWT Authentication</h3>
+        <p style="color: var(--gray-600); font-size: 0.95rem;">Secure, short-lived tokens for authentication with proper session management.</p>
+      </div>
+      <div style="background: white; padding: 32px; border-radius: 12px; border: 1px solid var(--gray-100);">
+        <h3 style="font-size: 1.25rem; font-weight: 700; color: var(--dark); margin-bottom: 12px;">Audit Log</h3>
+        <p style="color: var(--gray-600); font-size: 0.95rem;">Every action is logged in an immutable, tamper-evident audit trail.</p>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -42,6 +42,8 @@ export default function Onboarding() {
   }, []);
 
   useEffect(() => {
+    // Refresh server-backed onboarding state after mount.
+    // oxlint-disable-next-line react/set-state-in-effect
     refresh();
   }, [refresh]);
 

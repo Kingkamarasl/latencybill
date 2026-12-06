@@ -65,7 +65,7 @@ function SourceCard({ title, src, onKick }: { title: string; src: DiscoverySourc
       {src.ok ? (
         <>
           <RecordTable records={src.records} />
-          {onKick && src.records.map((r, i) => r['mac-address'] || r['caller-id']).some(Boolean) && (
+          {onKick && src.records.map((r) => r['mac-address'] || r['caller-id']).some(Boolean) && (
             <div className="mt-2 flex flex-wrap gap-1">
               {src.records.filter(r => r['mac-address'] || r['caller-id']).slice(0, 20).map((r, i) => (
                 <button key={i} onClick={() => onKick(String(r['mac-address'] || r['caller-id']))}
@@ -118,7 +118,11 @@ export default function DeviceDetailPage() {
     }
   }, [id]);
 
-  useEffect(() => { loadDetail(); }, [loadDetail]);
+  useEffect(() => {
+    // Load the selected router from the API when its id changes.
+    // oxlint-disable-next-line react/set-state-in-effect
+    loadDetail();
+  }, [loadDetail]);
 
   useEffect(() => {
     if (tab === 'discovered' && !discovery) {
@@ -135,7 +139,7 @@ export default function DeviceDetailPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, section, id]);
 
-  const loadSection = async (sec: string) => {
+  async function loadSection(sec: string) {
     try {
       const res = await getConfigSection(id, sec);
       setSectionRecords(res.data.records);
@@ -143,7 +147,7 @@ export default function DeviceDetailPage() {
     } catch (err: any) {
       setError(err.response?.data?.error || 'Failed to load config section');
     }
-  };
+  }
 
   const act = async (fn: () => Promise<unknown>, msg?: string) => {
     setBusy(true);

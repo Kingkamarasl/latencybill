@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { listInvoices, downloadInvoicePDF } from '@/lib/api';
 import { type Invoice } from '@/lib/types';
-import { RefreshCw, FileText, Download } from 'lucide-react';
+import { RefreshCw, Download } from 'lucide-react';
 
 export default function Invoices() {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
@@ -11,7 +11,7 @@ export default function Invoices() {
     loadInvoices();
   }, []);
 
-  const loadInvoices = async () => {
+  async function loadInvoices() {
     try {
       const res = await listInvoices();
       setInvoices(res.data);
@@ -20,7 +20,7 @@ export default function Invoices() {
     } finally {
       setLoading(false);
     }
-  };
+  }
 
   const handleDownload = async (id: string) => {
     try {

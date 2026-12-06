@@ -48,7 +48,7 @@ export default function Devices() {
     loadDevices();
   }, []);
 
-  const loadDevices = async () => {
+  async function loadDevices() {
     try {
       const res = await listDevices();
       setDevices(res.data);
@@ -57,7 +57,7 @@ export default function Devices() {
     } finally {
       setLoading(false);
     }
-  };
+  }
 
   const handlePing = async (id: string) => {
     try {

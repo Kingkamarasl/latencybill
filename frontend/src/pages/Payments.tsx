@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
-import { listPayments, createPayment, manualPayment } from '@/lib/api';
+import { listPayments, manualPayment } from '@/lib/api';
 import { type Payment } from '@/lib/types';
-import { Plus, RefreshCw, CreditCard } from 'lucide-react';
+import { Plus } from 'lucide-react';
 
 export default function Payments() {
   const [payments, setPayments] = useState<Payment[]>([]);
@@ -15,7 +15,7 @@ export default function Payments() {
     loadPayments();
   }, []);
 
-  const loadPayments = async () => {
+  async function loadPayments() {
     try {
       const res = await listPayments();
       setPayments(res.data);
@@ -24,7 +24,7 @@ export default function Payments() {
     } finally {
       setLoading(false);
     }
-  };
+  }
 
   const handleManualPayment = async (e: React.FormEvent) => {
     e.preventDefault();

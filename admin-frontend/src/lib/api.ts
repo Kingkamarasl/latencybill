@@ -17,28 +17,191 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T = unknown>(
-  path: string,
-  opts: { method?: string; body?: unknown } = {}
-): Promise<T> {
+function request(base: string, path: string, opts: { method?: string; body?: unknown } = {}): Promise<Response> {
   const method = opts.method || (opts.body !== undefined ? 'POST' : 'GET');
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (method !== 'GET' && method !== 'HEAD') {
     const csrf = readCookie(CSRF_COOKIE);
     if (csrf) headers['x-csrf-token'] = csrf;
   }
-  const res = await fetch(`/api/platform${path}`, {
+  return fetch(`${base}${path}`, {
     method,
     headers,
     credentials: 'include',
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
   });
+}
+
+async function parseJson<T>(res: Response): Promise<T> {
   const text = await res.text();
   const data = text ? JSON.parse(text) : null;
   if (!res.ok) {
     throw new ApiError(res.status, (data && (data as { error?: string }).error) || `Request failed (${res.status})`);
   }
   return data as T;
+}
+
+export async function api<T = unknown>(
+  path: string,
+  opts: { method?: string; body?: unknown } = {}
+): Promise<T> {
+  return parseJson(await request('/api/platform', path, opts));
+}
+
+// --- Platform system management (mounted on /api/platform/system/*)
+// Same admin session cookie + CSRF double-submit as api().
+
+export interface Device {
+  id: string;
+  name: string;
+  ip_address: string;
+  secret: string | null;
+  model: string | null;
+  location: string | null;
+  status: string | null;
+  last_seen: string | null;
+  wg_enabled: boolean;
+  wg_public_key: string | null;
+  wg_tunnel_ip: string | null;
+  wg_port: number | null;
+  api_enabled: boolean | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DeviceHealth {
+  device: Device;
+  diagnostics: {
+    status: string;
+    radiusTrafficFresh: boolean;
+    lastSeen: string | null;
+    secondsSinceSeen: number | null;
+    activeSessions: number;
+    wireguard: { enabled: boolean; tunnelIp: string | null; onboarded: boolean };
+    issues: string[];
+    recommendation: string | null;
+  };
+}
+
+export interface NetworkAlert {
+  id: string;
+  tenant_id: string;
+  device_id: string | null;
+  alert_type: string;
+  severity: string;
+  message: string;
+  is_acknowledged: boolean;
+  acknowledged_by: string | null;
+  acknowledged_at: string | null;
+  created_at: string;
+  device_name: string | null;
+}
+
+export interface BandwidthSnapshot {
+  id: string;
+  tenant_id: string;
+  device_id: string | null;
+  customer_id: string | null;
+  input_bytes: number;
+  output_bytes: number;
+  input_packets: number;
+  output_packets: number;
+  recorded_at: string;
+}
+
+export interface SupportTicket {
+  id: string;
+  tenant_id: string;
+  customer_id: string | null;
+  reseller_id: string | null;
+  subject: string;
+  description: string;
+  priority: string;
+  status: string;
+  assigned_to: string | null;
+  created_at: string;
+  updated_at: string;
+  customer_name: string | null;
+  customer_email: string | null;
+}
+
+export interface FeatureFlagRow {
+  flag: string;
+  enabled: boolean;
+  tenant_id: string | null;
+  updated_at: string;
+}
+
+export interface SystemStats {
+  tenants: number;
+  staff: number;
+  devices: number;
+  customers: number;
+  activeSessions: number;
+  unacknowledgedAlerts: number;
+  openTickets: number;
+}
+
+// --- Typed system management functions --------------------------------------
+
+export async function listDevices(): Promise<Device[]> {
+  return api<Device[]>('/system/devices');
+}
+
+export async function getDevice(id: string): Promise<Device> {
+  return api<Device>(`/system/devices/${id}`);
+}
+
+export async function getDeviceHealth(id: string): Promise<DeviceHealth> {
+  return api<DeviceHealth>(`/system/devices/${id}/health`);
+}
+
+export async function pingDevice(id: string): Promise<{ reachable: boolean; status: string }> {
+  return api<{ reachable: boolean; status: string }>(`/system/devices/${id}/ping`, { method: 'POST' });
+}
+
+export async function listAlerts(opts?: { acknowledged?: string; deviceId?: string; limit?: number }): Promise<NetworkAlert[]> {
+  const p = new URLSearchParams();
+  if (opts?.acknowledged !== undefined) p.set('acknowledged', opts.acknowledged);
+  if (opts?.deviceId) p.set('deviceId', opts.deviceId);
+  if (opts?.limit !== undefined) p.set('limit', String(opts.limit));
+  return api<NetworkAlert[]>(`/system/alerts?${p.toString()}`);
+}
+
+export async function acknowledgeAlert(id: string): Promise<NetworkAlert> {
+  return api<NetworkAlert>(`/system/alerts/${id}/acknowledge`, { method: 'PATCH' });
+}
+
+export async function listBandwidthSnapshots(opts?: { deviceId?: string; startDate?: string; endDate?: string; limit?: number }): Promise<BandwidthSnapshot[]> {
+  const p = new URLSearchParams();
+  if (opts?.deviceId) p.set('deviceId', opts.deviceId);
+  if (opts?.startDate) p.set('startDate', opts.startDate);
+  if (opts?.endDate) p.set('endDate', opts.endDate);
+  if (opts?.limit !== undefined) p.set('limit', String(opts.limit));
+  return api<BandwidthSnapshot[]>(`/system/bandwidth/snapshots?${p.toString()}`);
+}
+
+export async function listSupportTickets(opts?: { status?: string; limit?: number; offset?: number }): Promise<SupportTicket[]> {
+  const p = new URLSearchParams();
+  if (opts?.status) p.set('status', opts.status);
+  if (opts?.limit !== undefined) p.set('limit', String(opts.limit));
+  if (opts?.offset !== undefined) p.set('offset', String(opts.offset));
+  return api<SupportTicket[]>(`/system/support/tickets?${p.toString()}`);
+}
+
+export async function listFeatureFlags(): Promise<FeatureFlagRow[]> {
+  return api<FeatureFlagRow[]>('/system/feature-flags');
+}
+
+export async function updateFeatureFlag(flag: string, enabled: boolean, tenantId?: string): Promise<FeatureFlagRow> {
+  return api<FeatureFlagRow>(`/system/feature-flags/${flag}`, {
+    method: 'PATCH',
+    body: { enabled, tenantId }
+  });
+}
+
+export async function getSystemStats(): Promise<SystemStats> {
+  return api<SystemStats>('/system/stats');
 }
 
 // --- Types -------------------------------------------------------------------

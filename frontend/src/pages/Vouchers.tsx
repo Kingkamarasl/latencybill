@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { listVouchers, generateVouchers, redeemVoucher } from '@/lib/api';
 import { type Voucher } from '@/lib/types';
-import { Plus, RefreshCw, Phone, CheckCircle } from 'lucide-react';
+import { Plus, CheckCircle } from 'lucide-react';
 
 export default function Vouchers() {
   const [vouchers, setVouchers] = useState<Voucher[]>([]);
@@ -15,7 +15,7 @@ export default function Vouchers() {
     loadVouchers();
   }, []);
 
-  const loadVouchers = async () => {
+  async function loadVouchers() {
     try {
       const res = await listVouchers();
       setVouchers(res.data);
@@ -24,7 +24,7 @@ export default function Vouchers() {
     } finally {
       setLoading(false);
     }
-  };
+  }
 
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();

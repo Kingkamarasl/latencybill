@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { listSessions, disconnectCustomer, coaCustomer } from '@/lib/api';
 import { type Session } from '@/lib/types';
 import { RefreshCw, Power, BarChart2 } from 'lucide-react';
@@ -8,11 +8,7 @@ export default function Sessions() {
   const [loading, setLoading] = useState(true);
   const [activeOnly, setActiveOnly] = useState(true);
 
-  useEffect(() => {
-    loadSessions();
-  }, [activeOnly]);
-
-  const loadSessions = async () => {
+  const loadSessions = useCallback(async () => {
     try {
       const res = await listSessions({ active: activeOnly ? 'true' : undefined });
       setSessions(res.data);
@@ -21,7 +17,13 @@ export default function Sessions() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [activeOnly]);
+
+  useEffect(() => {
+    // This starts an asynchronous API request; state updates happen after the response.
+    // oxlint-disable-next-line react/set-state-in-effect
+    loadSessions();
+  }, [loadSessions]);
 
   const handleDisconnect = async (id: string) => {
     if (!confirm('Disconnect this session?')) return;

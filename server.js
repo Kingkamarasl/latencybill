@@ -73,6 +73,7 @@ const ACCT_INTERIM_INTERVAL = parseInt(process.env.ACCT_INTERIM_INTERVAL, 10) ||
 const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-production';
 const ADMIN_USER = process.env.ADMIN_USER || 'admin';
 const ADMIN_PASS = process.env.ADMIN_PASS || 'admin123';
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
 
 if (!DATABASE_URL) {
   console.error('❌ DATABASE_URL is required. See .env.example');
@@ -85,6 +86,7 @@ if (process.env.NODE_ENV === 'production') {
   if (!process.env.RADIUS_SECRET || RADIUS_SECRET === 'testing123') insecure.push('RADIUS_SECRET');
   if (!process.env.ADMIN_PASS || ADMIN_PASS === 'admin123') insecure.push('ADMIN_PASS');
   if (!process.env.CREDS_ENC_KEY) insecure.push('CREDS_ENC_KEY');
+  if (ALLOWED_ORIGINS.length === 0) insecure.push('ALLOWED_ORIGINS');
   if (insecure.length > 0) {
     console.error(`❌ Refusing to start in production with missing/default secrets: ${insecure.join(', ')}`);
     process.exit(1);
@@ -124,13 +126,12 @@ const pool = new Pool({
 // ---------------------------------------------------------------------------
 const app = express();
 app.use(helmet());
-// Cookie-session auth (auth v2) needs credentials; origins are reflected when
-// ALLOWED_ORIGINS is unset (previous permissive behavior) and restricted when set.
-const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
+// Cookie-session auth needs credentials. Production requires an explicit
+// allowlist; development retains the convenient open-origin behavior.
 app.use(cors({
   origin(origin, cb) {
     if (!origin || ALLOWED_ORIGINS.length === 0 || ALLOWED_ORIGINS.includes(origin)) return cb(null, true);
-    return cb(new Error('Origin not allowed by CORS'));
+    return cb(null, false);
   },
   credentials: true
 }));
@@ -267,6 +268,7 @@ const { PlatformTenantsService } = require('./lib/platform-tenants');
 const { isBlockedImpersonationRequest } = require('./lib/impersonation');
 const { RbacService } = require('./lib/rbac');
 const { createPlatformAdminRouter } = require('./routes/platform/auth');
+const { createPlatformSystemRouter } = require('./routes/platform/system');
 
 const platformConfig = platformCfg();
 const platformAuditService = new PlatformAuditService(pool);
@@ -307,6 +309,12 @@ app.use('/api/platform', createPlatformAdminRouter({
   tenantsService: platformTenantsService
 }));
 console.log('🛡️ Platform Admin (staff realm + RBAC + audit + tenants): mounted (flag: platform_admin)');
+
+// Platform Admin — system management (fleet, alerts, bandwidth, support, flags, stats)
+app.use('/api/platform/system', createPlatformSystemRouter({
+  pool, authService: platformAuthService, rbac: rbacService, featureFlags, auditSink: platformAuditSink
+}));
+console.log('⚙️ Platform System (fleet, alerts, bandwidth, support, flags, stats): mounted (flag: platform_admin)');
 
 // ===========================================================================
 app.post('/api/auth/login', async (req, res) => {
@@ -655,12 +663,7 @@ app.get('/api/devices/:id/wireguard/peer-config', authenticateToken, requireRole
   }
 });
 
-/** Strip secrets that must never leave the server in list/detail responses. */
-function sanitizeDevice(row) {
-  if (!row) return row;
-  const { wg_private_key, api_password, ...rest } = row;
-  return rest;
-}
+const { sanitizeDevice } = require('./lib/device-utils');
 
 /** Build the paste-ready RouterOS script; tunnel mode when WG is onboarded. */
 function buildDeviceSetupScript(device, wgCfg) {

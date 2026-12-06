@@ -1,35 +1,39 @@
+import { lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import Layout from '@/components/Layout';
-import Login from '@/pages/Login';
-import Signup from '@/pages/Signup';
-import VerifyEmail from '@/pages/VerifyEmail';
-import { ForgotPassword, ResetPassword } from '@/pages/PasswordReset';
-import AcceptInvite from '@/pages/AcceptInvite';
-import Onboarding from '@/pages/Onboarding';
-import AccountSecurity from '@/pages/AccountSecurity';
-import AccountTeam from '@/pages/AccountTeam';
-import Dashboard from '@/pages/Dashboard';
-import Customers from '@/pages/Customers';
-import Plans from '@/pages/Plans';
-import Devices from '@/pages/Devices';
-import DeviceDetail from '@/pages/DeviceDetail';
-import Adoption from '@/pages/Adoption';
-import Sessions from '@/pages/Sessions';
-import Invoices from '@/pages/Invoices';
-import Payments from '@/pages/Payments';
-import Vouchers from '@/pages/Vouchers';
-import Bandwidth from '@/pages/Bandwidth';
-import Support from '@/pages/Support';
-import Alerts from '@/pages/Alerts';
-import Reports from '@/pages/Reports';
-import Settings from '@/pages/Settings';
 import { getAuth } from '@/lib/api';
+
+const Login = lazy(() => import('@/pages/Login'));
+const Signup = lazy(() => import('@/pages/Signup'));
+const VerifyEmail = lazy(() => import('@/pages/VerifyEmail'));
+const ForgotPassword = lazy(() => import('@/pages/PasswordReset').then((m) => ({ default: m.ForgotPassword })));
+const ResetPassword = lazy(() => import('@/pages/PasswordReset').then((m) => ({ default: m.ResetPassword })));
+const AcceptInvite = lazy(() => import('@/pages/AcceptInvite'));
+const Onboarding = lazy(() => import('@/pages/Onboarding'));
+const AccountSecurity = lazy(() => import('@/pages/AccountSecurity'));
+const AccountTeam = lazy(() => import('@/pages/AccountTeam'));
+const Dashboard = lazy(() => import('@/pages/Dashboard'));
+const Customers = lazy(() => import('@/pages/Customers'));
+const Plans = lazy(() => import('@/pages/Plans'));
+const Devices = lazy(() => import('@/pages/Devices'));
+const DeviceDetail = lazy(() => import('@/pages/DeviceDetail'));
+const Adoption = lazy(() => import('@/pages/Adoption'));
+const Sessions = lazy(() => import('@/pages/Sessions'));
+const Invoices = lazy(() => import('@/pages/Invoices'));
+const Payments = lazy(() => import('@/pages/Payments'));
+const Vouchers = lazy(() => import('@/pages/Vouchers'));
+const Bandwidth = lazy(() => import('@/pages/Bandwidth'));
+const Support = lazy(() => import('@/pages/Support'));
+const Alerts = lazy(() => import('@/pages/Alerts'));
+const Reports = lazy(() => import('@/pages/Reports'));
+const Settings = lazy(() => import('@/pages/Settings'));
 
 export default function App() {
   const auth = getAuth();
 
   return (
     <BrowserRouter>
+      <Suspense fallback={<div className="min-h-screen grid place-items-center text-gray-500">Loading…</div>}>
       <Routes>
         {/* Public routes (no auth required) */}
         <Route path="/login" element={<Login />} />
@@ -67,6 +71,7 @@ export default function App() {
         {/* Catch-all redirect */}
         <Route path="*" element={<Navigate to={auth ? '/dashboard' : '/login'} replace />} />
       </Routes>
+      </Suspense>
     </BrowserRouter>
   );
 }

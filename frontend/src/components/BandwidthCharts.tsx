@@ -106,7 +106,6 @@ export default function BandwidthCharts({
 
   const dates = Object.keys(byDate).sort();
   const inputData = dates.map((d) => ({ name: d, input: byDate[d].input / 1048576 })); // MB
-  const outputData = dates.map((d) => ({ name: d, output: byDate[d].output / 1048576 })); // MB
 
   const totalInput = snapshots.reduce((sum, s) => sum + s.input_bytes, 0);
   const totalOutput = snapshots.reduce((sum, s) => sum + s.output_bytes, 0);

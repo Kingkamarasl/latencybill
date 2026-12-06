@@ -73,12 +73,12 @@ export default function Adoption() {
     wanInterface: '', lanInterfaces: '', ttlMinutes: 45,
   });
   const [created, setCreated] = useState<{ script: string; token: string; expiresAt: string; warnings: string[] } | null>(null);
-  const [, setTick] = useState(0);
+  const [now, setNow] = useState(() => Date.now());
   const tickRef = useRef<number | null>(null);
 
   // 1s re-render tick for countdowns
   useEffect(() => {
-    tickRef.current = window.setInterval(() => setTick((t) => t + 1), 1000);
+    tickRef.current = window.setInterval(() => setNow(Date.now()), 1000);
     return () => { if (tickRef.current) clearInterval(tickRef.current); };
   }, []);
 
@@ -104,6 +104,8 @@ export default function Adoption() {
   }, []);
 
   useEffect(() => {
+    // Refresh enrollments when the feature flag becomes available.
+    // oxlint-disable-next-line react/set-state-in-effect
     if (enabled) load();
   }, [enabled, load]);
 
@@ -220,7 +222,7 @@ export default function Adoption() {
                 </td>
                 <td className="px-6 py-4 text-sm text-gray-600">
                   {['pending', 'contacted'].includes(e.status)
-                    ? <span className={new Date(e.expires_at).getTime() - Date.now() < 300000 ? 'text-red-600 font-medium' : ''}>{countdown(e.expires_at)}</span>
+                    ? <span className={new Date(e.expires_at).getTime() - now < 300000 ? 'text-red-600 font-medium' : ''}>{countdown(e.expires_at)}</span>
                     : '—'}
                 </td>
                 <td className="px-6 py-4"><Checklist enrollmentId={e.id} /></td>

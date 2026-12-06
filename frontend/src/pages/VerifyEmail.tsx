@@ -6,13 +6,11 @@ import { CheckCircle2, XCircle, Loader2 } from 'lucide-react';
 export default function VerifyEmail() {
   const [params] = useSearchParams();
   const token = params.get('token') || '';
-  const [state, setState] = useState<'loading' | 'ok' | 'error'>('loading');
-  const [message, setMessage] = useState('');
+  const [state, setState] = useState<'loading' | 'ok' | 'error'>(token ? 'loading' : 'error');
+  const [message, setMessage] = useState(token ? '' : 'Missing verification token.');
 
   useEffect(() => {
     if (!token) {
-      setState('error');
-      setMessage('Missing verification token.');
       return;
     }
     v2VerifyEmail(token)

@@ -1,12 +1,10 @@
 import { useState, useEffect } from 'react';
-import { getStats, listDevices, listCustomers, listInvoices, listSessions } from '@/lib/api';
+import { getStats, listDevices } from '@/lib/api';
 import { type Stats, type Device } from '@/lib/types';
 import {
-  TrendingUp,
   Users,
   CreditCard,
   Activity,
-  Wifi,
   AlertCircle,
   Plus,
   Router,
@@ -19,40 +17,9 @@ const formatCurrency = (amount: number, currency = 'USD') => {
   }).format(amount);
 };
 
-const statCards = [
-  {
-    label: 'Total Customers',
-    value: '0',
-    icon: Users,
-    color: 'text-blue-600',
-    bg: 'bg-blue-50',
-    href: '/customers',
-  },
-  {
-    label: 'Active Sessions',
-    value: '0',
-    icon: Activity,
-    color: 'text-green-600',
-    bg: 'bg-green-50',
-    href: '/sessions',
-  },
-  {
-    label: 'Total Revenue',
-    value: '$0',
-    icon: CreditCard,
-    color: 'text-emerald-600',
-    bg: 'bg-emerald-50',
-    href: '/invoices',
-  },
-  {
-    label: 'Unpaid Invoices',
-    value: '0',
-    icon: AlertCircle,
-    color: 'text-amber-600',
-    bg: 'bg-amber-50',
-    href: '/invoices',
-  },
-];
+const formatNumber = (num: number) => {
+  return new Intl.NumberFormat('en-US').format(num);
+};
 
 export default function Dashboard() {
   const [stats, setStats] = useState<Stats>({
@@ -62,39 +29,58 @@ export default function Dashboard() {
     unpaidInvoices: 0,
   });
   const [devices, setDevices] = useState<Device[]>([]);
-  const [loading, setLoading] = useState(true);
-
   useEffect(() => {
     const load = async () => {
       try {
-        const [sRes, dRes, cRes, iRes, sRes2] = await Promise.all([
+        const [sRes, dRes] = await Promise.all([
           getStats(),
           listDevices(),
-          listCustomers(),
-          listInvoices(),
-          listSessions({ active: 'true' }),
         ]);
         setStats(sRes.data);
         setDevices(dRes.data);
       } catch (err) {
         console.error(err);
-      } finally {
-        setLoading(false);
       }
     };
     load();
   }, []);
 
-  if (loading) {
-    return (
-      <div className="p-8 flex flex-col items-center justify-center min-h-[400px]">
-        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600" />
-        <p className="mt-4 text-gray-600">Loading...</p>
-      </div>
-    );
-  }
-
   const onlineDevices = devices.filter((d) => d.status === 'online').length;
+
+  const statCards = [
+    {
+      label: 'Total Customers',
+      value: formatNumber(stats.totalCustomers),
+      icon: Users,
+      color: 'text-blue-600',
+      bg: 'bg-blue-50',
+      href: '/customers',
+    },
+    {
+      label: 'Active Sessions',
+      value: formatNumber(stats.activeSessions),
+      icon: Activity,
+      color: 'text-green-600',
+      bg: 'bg-green-50',
+      href: '/sessions',
+    },
+    {
+      label: 'Total Revenue',
+      value: formatCurrency(stats.totalRevenue, stats.totalRevenue > 0 ? 'USD' : 'USD'),
+      icon: CreditCard,
+      color: 'text-emerald-600',
+      bg: 'bg-emerald-50',
+      href: '/invoices',
+    },
+    {
+      label: 'Unpaid Invoices',
+      value: formatNumber(stats.unpaidInvoices),
+      icon: AlertCircle,
+      color: 'text-amber-600',
+      bg: 'bg-amber-50',
+      href: '/invoices',
+    },
+  ];
 
   return (
     <div className="space-y-6">
@@ -116,8 +102,8 @@ export default function Dashboard() {
                 <p className="text-sm font-medium text-gray-600">{card.label}</p>
                 <p className="text-2xl font-bold text-gray-900">{card.value}</p>
               </div>
-              <div className={`w-10 h-10 rounded-lg flex items-center justify-center bg-gray-100 ${card.bg}`}>
-                <card.icon className="h-5 w-5 {card.color}" />
+              <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${card.bg}`}>
+                <card.icon className={`h-5 w-5 ${card.color}`} />
               </div>
             </div>
           </a>
@@ -166,7 +152,7 @@ export default function Dashboard() {
                     <td className="px-4 py-3 font-medium text-gray-900">{d.name}</td>
                     <td className="px-4 py-3 text-gray-600 font-mono text-sm">{d.ip_address}</td>
                     <td className="px-4 py-3">
-                      <span className={`px-2 py-0.5 rounded text-xs font-medium ${
+                      <span className={`px-2 py-1 rounded-full text-xs font-medium ${
                         d.status === 'online' ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-600'
                       }`}>
                         {d.status}
@@ -185,7 +171,7 @@ export default function Dashboard() {
         )}
       </div>
 
-      {/* Quick actions */}
+      {/* Quick Actions */}
       <div className="bg-white rounded-xl shadow border border-gray-200 p-6">
         <h3 className="text-lg font-bold text-gray-900 mb-4">Quick Actions</h3>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">

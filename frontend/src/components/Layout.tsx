@@ -8,11 +8,9 @@ import {
   CreditCard,
   FileText,
   Activity,
-  Ticket,
   HelpCircle,
   LayoutDashboard,
   Wifi,
-  AlertCircle,
   BarChart3,
   Settings,
   Router,
@@ -20,9 +18,9 @@ import {
   Ticket as TicketIcon,
   Bell,
   Search,
-  User,
   ChevronDown,
 } from 'lucide-react';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { clearAuth, getAuth, getFeatureFlags } from '@/lib/api';
 import { v2Logout } from '@/lib/api-v2';
 import { BRAND } from '@/config/brand';
@@ -68,13 +66,6 @@ const GROUPED_NAV = [
     ],
   },
 ];
-
-interface NavItem {
-  name: string;
-  href: string;
-  icon: React.ElementType;
-  flag?: string;
-}
 
 export default function Layout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -238,7 +229,7 @@ export default function Layout() {
         {/* Main content */}
         <div className="flex-1 min-w-0 flex flex-col">
           <main className="flex-1 p-6 lg:p-8 overflow-y-auto">
-            <Outlet />
+            <ErrorBoundary><Outlet /></ErrorBoundary>
           </main>
         </div>
       </div>

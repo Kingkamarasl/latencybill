@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MikroTik Billing — Network Billing for MikroTik</title>
+  <meta name="description" content="Run your ISP billing on MikroTik. RADIUS auth, prepaid vouchers, captive portal, and remote router management in one server." />
+  <link rel="stylesheet" href="/css/style.css" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
+</head>
+<body>
+  <a href="#content" class="skip-link">Skip to content</a>
+
+  <nav class="navbar">
+    <div class="nav-container">
+      <div class="nav-brand">
+        <span>MikroTik Billing</span>
+      </div>
+      <div class="nav-links">
+        <a href="#home">Home</a>
+        <a href="#features">Features</a>
+        <a href="#how-it-works">How it works</a>
+        <a href="#pricing">Pricing</a>
+        <a href="#use-cases">Use cases</a>
+        <a href="#about">About</a>
+        <a href="#contact">Contact</a>
+      </div>
+      <a href="/signup" class="btn-primary">Get started</a>
+      <button class="nav-toggle" id="navToggle">
+        <span></span><span></span><span></span>
+      </button>
+    </div>
+  </nav>
+
+  <section id="home" class="hero">
+    <div class="hero-container">
+      <div class="hero-content">
+        <h1>Network Billing for MikroTik</h1>
+        <p>RADIUS authentication, prepaid vouchers, captive portal, auto-suspend, and remote router management — all in one platform.</p>
+        <div class="hero-actions">
+          <a href="/signup" class="btn-primary btn-large">Start free trial</a>
+          <a href="/cpanel/login" class="btn-outline">Admin login</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="features" class="features">
+    <div class="container">
+      <h2 class="section-title">Features</h2>
+      <p class="section-subtitle">Everything an ISP needs to run and grow.</p>
+      <div class="features-grid">
+        <div class="feature-card">
+          <div class="feature-icon"><i class="fas fa-wifi"></i></div>
+          <h3>RADIUS Auth & Accounting</h3>
+          <p>Hotspot and PPPoE users authenticate against your billing server with real-time usage tracking.</p>
+        </div>
+        <div class="feature-card">
+          <div class="feature-icon"><i class="fas fa-credit-card"></i></div>
+          <h3>Prepaid Vouchers</h3>
+          <p>Printable scratch cards customers redeem for instant access - no account needed.</p>
+        </div>
+        <div class="feature-card">
+          <div class="feature-icon"><i class="fas fa-shield-halved"></i></div>
+          <h3>Auto-Suspend</h3>
+          <p>Unpaid or expired customers are disconnected automatically via RADIUS CoA.</p>
+        </div>
+        <div class="feature-card">
+          <div class="feature-icon"><i class="fas fa-users"></i></div>
+          <h3>Multi-Tenant</h3>
+          <p>Run many ISPs on one platform with separate customers, plans, and branding per tenant.</p>
+        </div>
+        <div class="feature-card">
+          <div class="feature-icon"><i class="fas fa-router"></i></div>
+          <h3>Router Auto-Provisioning</h3>
+          <p>Routers phone home on first boot and configure themselves automatically.</p>
+        </div>
+        <div class="feature-card">
+          <div class="feature-icon"><i class="fas fa-shield-halved"></i></div>
+          <h3>Remote Management</h3>
+          <p>Config backups with diff/restore, web terminal gateway, and network alerts.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="how-it-works" class="how-it-works bg-light">
+    <div class="container">
+      <h2 class="section-title">How it works</h2>
+      <p class="section-subtitle">Connect your MikroTik router in three steps.</p>
+      <div class="steps-grid">
+        <div class="step-card">
+          <div class="step-number">01</div>
+          <h3>Install the billing server</h3>
+          <p>Run the billing server on any Linux server or VM. One Docker command gets you started.</p>
+        </div>
+        <div class="step-card">
+          <div class="step-number">02</div>
+          <h3>Paste one script to your router</h3>
+          <p>Copy a single RouterOS script from the dashboard and paste it into your MikroTik terminal.</p>
+        </div>
+        <div class="step-card">
+          <div class="step-number">03</div>
+          <h3>Customers connect and pay</h3>
+          <p>Users connect to your hotspot, see a captive portal, and pay with a voucher or online payment.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="pricing" class="pricing">
+    <div class="container">
+      <h2 class="section-title">Simple, transparent pricing</h2>
+      <p class="section-subtitle">One price per ISP. No per-customer fees. Upgrade or cancel anytime.</p>
+      <div class="pricing-grid">
+        <div class="pricing-card">
+          <h3>Starter</h3>
+          <div class="price">$29<span>/month</span></div>
+          <p>For small ISPs getting started</p>
+          <ul class="features-list">
+            <li><i class="fas fa-check"></i> Up to 100 customers</li>
+            <li><i class="fas fa-check"></i> RADIUS auth & accounting</li>
+            <li><i class="fas fa-check"></i> Hotspot & PPPoE</li>
+            <li><i class="fas fa-check"></i> Basic reporting</li>
+            <li><i class="fas fa-check"></i> Email support</li>
+          </ul>
+          <a href="/signup" class="btn-primary btn-block">Get started</a>
+        </div>
+        <div class="pricing-card featured">
+          <div class="badge">Most popular</div>
+          <h3>Growth</h3>
+          <div class="price">$79<span>/month</span></div>
+          <p>For growing ISPs with multiple routers</p>
+          <ul class="features-list">
+            <li><i class="fas fa-check"></i> Up to 500 customers</li>
+            <li><i class="fas fa-check"></i> Prepaid vouchers</li>
+            <li><i class="fas fa-check"></i> Auto-suspend on expiry</li>
+            <li><i class="fas fa-check"></i> Rate limiting</li>
+            <li><i class="fas fa-check"></i> MAC authentication</li>
+            <li><i class="fas fa-check"></i> Priority support</li>
+          </ul>
+          <a href="/signup" class="btn-primary btn-block">Get started</a>
+        </div>
+        <div class="pricing-card">
+          <h3>Enterprise</h3>
+          <div class="price">$199<span>/month</span></div>
+          <p>For large ISPs with multiple routers</p>
+          <ul class="features-list">
+            <li><i class="fas fa-check"></i> Unlimited customers</li>
+            <li><i class="fas fa-check"></i> Multi-tenant support</li>
+            <li><i class="fas fa-check"></i> Reseller wallets & commissions</li>
+            <li><i class="fas fa-check"></i> Custom branding</li>
+            <li><i class="fas fa-check"></i> Priority support</li>
+            <li><i class="fas fa-check"></i> SLA guarantee</li>
+          </ul>
+          <a href="/signup" class="btn-primary btn-block">Get started</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="use-cases" class="use-cases bg-light">
+    <div class="container">
+      <h2 class="section-title">Use cases</h2>
+      <p class="section-subtitle">Who uses MikroTik Billing?</p>
+      <div class="use-cases-grid">
+        <div class="use-case-card">
+          <div class="use-case-icon">📶</div>
+          <h3>WISP (Wireless ISP)</h3>
+          <p>Rural ISPs using hotspot/PPPoE with RADIUS billing, vouchers, and auto-suspend.</p>
+        </div>
+        <div class="use-case-card">
+          <div class="use-case-icon">🏨</div>
+          <h3>Hotel & Café Wi-Fi</h3>
+          <p>Captive portal branding, time-based access, and guest Wi-Fi billing.</p>
+        </div>
+        <div class="use-case-card">
+          <div class="use-case-icon">🎓</div>
+          <h3>Campus Networks</h3>
+          <p>School and campus networks with MAC authentication and usage quotas.</p>
+        </div>
+        <div class="use-case-card">
+          <div class="use-case-icon">🏢</div>
+          <h3>Reseller ISPs</h3>
+          <p>Multi-tenant reseller wallets and commissions for sub-ISPs.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="about" class="about">
+    <div class="container">
+      <h2 class="section-title">About us</h2>
+      <p class="section-subtitle">Building billing infrastructure for WISPs since day one.</p>
+      <div class="about-content">
+        <p>MikroTik Billing was built by ISPs, for ISPs. We saw too many small providers stuck with expensive, complex billing platforms—or worse, managing customers in spreadsheets.</p>
+        <p>Our mission is to make professional network billing accessible to every WISP, regardless of size. From a single hotspot to a multi-router network, we provide the tools you need to run your business.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="contact" class="contact bg-light">
+    <div class="container">
+      <h2 class="section-title">Contact us</h2>
+      <p class="section-subtitle">Have questions? We'd love to hear from you.</p>
+      <div class="contact-grid">
+        <div class="contact-info">
+          <h3>Get in touch</h3>
+          <p>Have questions about MikroTik billing? Want to discuss your specific setup? We'd love to hear from you.</p>
+          <div class="contact-item">
+            <span><i class="fas fa-envelope"></i></span>
+            <span>Email: <a href="mailto:support@mikrotikbilling.com">support@mikrotikbilling.com</a></span>
+          </div>
+          <div class="contact-item">
+            <span><i class="fab fa-whatsapp"></i></span>
+            <span>WhatsApp: <a href="https://wa.me/15551234567">+1 555 1234567</a></span>
+          </div>
+        </div>
+        <div class="contact-cta">
+          <div class="cta-card">
+            <h3>Ready to get started?</h3>
+            <p>Sign up for free and start billing your customers in minutes.</p>
+            <a href="/signup" class="btn-primary btn-block">Start free trial</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <span class="footer-logo">MikroTik Billing</span>
+          <p>Network billing for MikroTik routers. Hotspot, PPPoE, vouchers, and multi-tenant ISP management.</p>
+        </div>
+        <div class="footer-links">
+          <h4>Product</h4>
+          <a href="/">Home</a>
+          <a href="#features">Features</a>
+          <a href="#how-it-works">How it works</a>
+          <a href="#pricing">Pricing</a>
+        </div>
+        <div class="footer-links">
+          <h4>Company</h4>
+          <a href="#about">About</a>
+          <a href="#contact">Contact</a>
+          <a href="/security">Security</a>
+        </div>
+        <div class="footer-links">
+          <h4>Legal</h4>
+          <a href="/terms">Terms</a>
+          <a href="/privacy">Privacy</a>
+          <a href="/acceptable-use">Acceptable Use</a>
+          <a href="/cookie-policy">Cookie Policy</a>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <p>MikroTik and RouterOS are trademarks of MikroTik Ltd. MikroTik Billing is an independent product and is not affiliated with or endorsed by MikroTik Ltd.</p>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/js/main.js"></script>
+</body>
+</html>

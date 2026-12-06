@@ -47,8 +47,16 @@ npm install
 Using Docker Compose (recommended):
 
 ```bash
+cp .env.example .env
+# Set a strong POSTGRES_PASSWORD and production secrets/origins in .env
 docker-compose up -d db
 ```
+
+PostgreSQL stays on the private Compose network by default. If you need host
+access for local development, add a localhost-only port mapping (`127.0.0.1:5432:5432`)
+to the `db` service. The `POSTGRES_PASSWORD` used in Compose must be URI-safe
+(or percent-encoded in `DATABASE_URL`). Production startup also requires an
+explicit `ALLOWED_ORIGINS` list for credentialed browser sessions.
 
 Or install PostgreSQL locally and create a database `mikrotik_billing`.
 

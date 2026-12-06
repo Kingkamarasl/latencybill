@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { listTickets, createTicket, addTicketMessage, updateTicket } from '@/lib/api';
 import { type SupportTicket } from '@/lib/types';
-import { Plus, RefreshCw, MessageCircle, Clock, HelpCircle } from 'lucide-react';
+import { Plus } from 'lucide-react';
 
 export default function Support() {
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
@@ -15,7 +15,7 @@ export default function Support() {
     loadTickets();
   }, []);
 
-  const loadTickets = async () => {
+  async function loadTickets() {
     try {
       const res = await listTickets();
       setTickets(res.data);
@@ -24,7 +24,7 @@ export default function Support() {
     } finally {
       setLoading(false);
     }
-  };
+  }
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();

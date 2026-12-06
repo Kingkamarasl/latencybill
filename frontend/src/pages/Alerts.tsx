@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { listNetworkAlerts, acknowledgeAlert } from '@/lib/api';
 import { type NetworkAlert } from '@/lib/types';
-import { RefreshCw, Bell, Check, AlertTriangle } from 'lucide-react';
+import { RefreshCw, Check, AlertTriangle } from 'lucide-react';
 
 const severityColor = (severity: string) => {
   switch (severity) {
@@ -20,7 +20,7 @@ export default function Alerts() {
     loadAlerts();
   }, []);
 
-  const loadAlerts = async () => {
+  async function loadAlerts() {
     try {
       const res = await listNetworkAlerts({ acknowledged: 'false' });
       setAlerts(res.data);
@@ -29,7 +29,7 @@ export default function Alerts() {
     } finally {
       setLoading(false);
     }
-  };
+  }
 
   const handleAcknowledge = async (id: string) => {
     try {

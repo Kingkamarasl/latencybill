@@ -14,7 +14,7 @@ export default function Settings() {
     loadTenants();
   }, []);
 
-  const loadTenants = async () => {
+  async function loadTenants() {
     try {
       const res = await listTenants();
       setTenants(res.data);
@@ -23,7 +23,7 @@ export default function Settings() {
     } finally {
       setLoading(false);
     }
-  };
+  }
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();

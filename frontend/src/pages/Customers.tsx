@@ -1,13 +1,12 @@
 import { useState, useEffect } from 'react';
 import {
-  listCustomers, createCustomer, updateCustomer, disconnectCustomer, coaCustomer, expiringSoon,
+  listCustomers, createCustomer, updateCustomer, disconnectCustomer, coaCustomer,
 } from '@/lib/api';
 import { type Customer } from '@/lib/types';
-import { Plus, Search, Edit, Power, RefreshCw } from 'lucide-react';
+import { Plus, Search, RefreshCw } from 'lucide-react';
 
 export default function Customers() {
   const [customers, setCustomers] = useState<Customer[]>([]);
-  const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
   const [formData, setFormData] = useState({
@@ -18,16 +17,14 @@ export default function Customers() {
     loadCustomers();
   }, []);
 
-  const loadCustomers = async () => {
+  async function loadCustomers() {
     try {
       const res = await listCustomers();
       setCustomers(res.data);
     } catch (err) {
       console.error(err);
-    } finally {
-      setLoading(false);
     }
-  };
+  }
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
