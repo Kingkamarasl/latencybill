@@ -9,7 +9,8 @@ if (!DATABASE_URL) {
   process.exit(1);
 }
 
-const PORT = Number.parseInt(process.env.DNS_SYSLOG_PORT || '5514', 10);
+const configuredPort = Number.parseInt(process.env.DNS_SYSLOG_PORT || '5514', 10);
+const PORT = Number.isInteger(configuredPort) && configuredPort >= 1024 && configuredPort <= 65535 ? configuredPort : 5514;
 const HOST = process.env.DNS_SYSLOG_HOST || '0.0.0.0';
 const MAX_PENDING = 500;
 const pool = new Pool({ connectionString: DATABASE_URL });
