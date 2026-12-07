@@ -45,3 +45,5 @@ The tenant-facing Router maintenance page exposes a read-only fleet inventory at
 The report can be exported as CSV from the browser. It is generated on demand and is not persisted as a historical snapshot. An unreachable router or an incomplete RouterOS update response is marked for review; the UI does not assume that missing version data means an update is available.
 
 This stage does not change update channels, install packages, reboot routers or schedule maintenance. Compatibility decisions and scheduled maintenance require a separate approval workflow with per-router preflight checks, backup validation, maintenance windows, explicit operator approval and durable recovery tracking.
+
+The inventory also reads RouterOS architecture and board identity plus RouterBOOT current/upgrade firmware values when the hardware exposes them. A RouterBOOT firmware difference is reported separately from a RouterOS package update; this page does not execute `/system/routerboard/upgrade`. These values are preflight evidence, not a definitive hardware support verdict. Unsupported RouterBOARD metadata remains unknown rather than being treated as a failure.
