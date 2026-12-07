@@ -291,3 +291,15 @@ export async function listAutomationQueue(status?: string): Promise<{ jobs: Auto
   if (status) p.set('status', status);
   return api<{ jobs: AutomationQueueJob[] }>('/automation/queue?' + p.toString());
 }
+
+
+// --- Platform-owned payment integrations ------------------------------------
+export interface PaymentIntegration {
+  id: string; provider: string; enabled: boolean; currency: string;
+  secretKeyConfigured: boolean; webhookSecretConfigured: boolean;
+  createdAt: string; updatedAt: string;
+}
+export async function listPaymentIntegrations(): Promise<PaymentIntegration[]> {
+  const result = await api<{ integrations: PaymentIntegration[] }>('/integrations/payments');
+  return result.integrations;
+}
