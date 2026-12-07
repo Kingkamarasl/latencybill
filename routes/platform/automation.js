@@ -15,8 +15,8 @@ const STATUSES = new Set(['queued', 'running', 'succeeded', 'failed', 'skipped']
 function safeError(value) {
   if (!value) return null;
   return String(value)
-    .replace(/(authorization\s*[:=]\s*bearer\s+)\S+/ig, '$1[redacted]')
-    .replace(/((?:password|secret|token|api[_-]?key|client[_-]?secret)\s*[:=]\s*)[^\s,;]+/ig, '$1[redacted]')
+    .replace(/\bBearer\s+\S+/ig, 'Bearer [redacted]')
+    .replace(/(["']?(?:password|secret|token|api[_-]?key|client[_-]?secret)["']?\s*[:=]\s*["']?)[^"'\s,;}]+(["']?)/ig, '$1[redacted]$2')
     .slice(0, 2000);
 }
 
