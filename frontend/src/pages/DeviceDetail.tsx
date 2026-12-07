@@ -228,7 +228,7 @@ export default function DeviceDetailPage() {
           data: res.data,
           verification: {
             status: 'checking', attempts: 0, version: null, uptime: null,
-            message: 'Command accepted. A durable background worker is checking router recovery; verification continues even if you close this page.'
+            message: 'Command accepted. A durable background verification job has been queued. It continues after you close this page when the automation worker is running.'
           }
         });
         await loadOperations();
