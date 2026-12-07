@@ -1338,64 +1338,75 @@ async function completeWebhookPayment({ provider, invoiceId, customerId, amount,
 
 if (PAYMENT_PROVIDER === 'stripe') {
   app.post('/api/webhooks/stripe', async (req, res) => {
+    let eventId = null;
     try {
       const signature = req.headers['stripe-signature'];
-      if (!signature) {
-        return res.status(400).json({ error: 'Missing Stripe signature' });
-      }
-      if (!req.rawBody) {
-        return res.status(400).json({ error: 'Missing raw request body' });
-      }
+      if (!signature) return res.status(400).json({ error: 'Missing Stripe signature' });
+      if (!req.rawBody) return res.status(400).json({ error: 'Missing raw request body' });
 
       let event;
       try {
         event = paymentGateway.verifyWebhook({ rawBody: req.rawBody, signature });
       } catch (err) {
-        console.error('❌ Webhook verification failed:', err.message);
+        console.error('Webhook verification failed:', err.message);
         return res.status(400).json({ error: 'Invalid signature' });
       }
 
-      const { id: eventId, type, data } = event;
+      eventId = event.id;
+      const { type, data } = event;
+      if (!eventId) return res.status(400).json({ error: 'Webhook event ID is required' });
 
-      // Idempotency: UNIQUE(provider, event_id) makes concurrent replays safe
-      try {
-        await pool.query(
-          'INSERT INTO webhook_events (provider, event_id, event_type, processed) VALUES ($1, $2, $3, false)',
-          ['stripe', eventId, type]
+      const inserted = await pool.query(
+        'INSERT INTO webhook_events (provider, event_id, event_type, processed) VALUES ($1, $2, $3, false) ON CONFLICT (event_id) DO NOTHING RETURNING id',
+        ['stripe', eventId, type]
+      );
+      if (!inserted.rows.length) {
+        const prior = await pool.query(
+          'SELECT processed FROM webhook_events WHERE provider = $1 AND event_id = $2',
+          ['stripe', eventId]
         );
-      } catch (err) {
-        if (err.code === '23505') return res.json({ received: true, duplicate: true });
-        throw err;
-      }
-
-      if (type === 'checkout.session.completed') {
-        const session = data; // verifyWebhook returns event.data.object
-        const customerId = session.metadata?.customerId;
-        const invoiceId = session.metadata?.invoiceId;
-        const amount = session.amount_total
-          ? paymentGateway.fromSmallestUnit(session.amount_total, session.currency || PAYMENT_CURRENCY)
-          : 0;
-
-        if (customerId && invoiceId) {
-          const result = await completeWebhookPayment({
-            provider: 'stripe', invoiceId, customerId, amount,
-            currency: (session.currency || PAYMENT_CURRENCY).toUpperCase(),
-            intentId: session.id
-          });
-          if (result.ok && !result.duplicate) {
-            console.log(`✅ Payment activated customer ${customerId} for invoice ${invoiceId}`);
-          }
+        if (prior.rows[0] && prior.rows[0].processed) {
+          return res.json({ received: true, duplicate: true });
         }
       }
 
       await pool.query(
-        'UPDATE webhook_events SET processed = true, processed_at = NOW(), response_status = 200 WHERE provider = $1 AND event_id = $2',
+        'UPDATE webhook_events SET attempt_count = attempt_count + 1, last_attempt_at = NOW(), last_error = NULL WHERE provider = $1 AND event_id = $2',
+        ['stripe', eventId]
+      );
+
+      if (type === 'checkout.session.completed') {
+        const session = data;
+        const customerId = session.metadata && session.metadata.customerId;
+        const invoiceId = session.metadata && session.metadata.invoiceId;
+        if (!customerId || !invoiceId || !session.id || session.amount_total === undefined) {
+          throw new Error('Completed checkout is missing required payment metadata');
+        }
+        const currency = String(session.currency || PAYMENT_CURRENCY).toUpperCase();
+        const amount = paymentGateway.fromSmallestUnit(session.amount_total, currency);
+        const result = await completeWebhookPayment({
+          provider: 'stripe', invoiceId, customerId, amount, currency, intentId: session.id
+        });
+        if (!result.ok) throw new Error(result.reason || 'Payment settlement validation failed');
+        if (!result.duplicate) {
+          console.log(`Payment confirmed for invoice ${invoiceId}; invoice paid: ${result.invoicePaid}`);
+        }
+      }
+
+      await pool.query(
+        'UPDATE webhook_events SET processed = true, processed_at = NOW(), response_status = 200, last_error = NULL WHERE provider = $1 AND event_id = $2',
         ['stripe', eventId]
       );
       res.json({ received: true });
     } catch (err) {
-      console.error('❌ Webhook handler error:', err.message);
-      res.status(500).json({ error: 'Webhook handler failed' });
+      console.error('Stripe webhook processing failed:', err.message);
+      if (eventId) {
+        await pool.query(
+          'UPDATE webhook_events SET response_status = 500, last_error = $3 WHERE provider = $1 AND event_id = $2 AND processed = false',
+          ['stripe', eventId, 'Payment webhook processing failed']
+        ).catch(() => {});
+      }
+      res.status(500).json({ error: 'Webhook processing failed; provider may retry' });
     }
   });
 }
@@ -1404,42 +1415,60 @@ if (PAYMENT_PROVIDER === 'stripe') {
 // real payment provider is configured — it completes payments without proof.
 if (PAYMENT_PROVIDER === 'mock' && process.env.NODE_ENV !== 'production') {
   app.post('/api/webhooks/mock', async (req, res) => {
+    let eventId = null;
     try {
       const { type, data } = req.body || {};
-      if (!data || !data.id) {
-        return res.status(400).json({ error: 'data.id required' });
-      }
-      const eventId = data.id;
+      if (!data || !data.id) return res.status(400).json({ error: 'data.id required' });
+      eventId = String(data.eventId || data.id);
 
-      try {
-        await pool.query(
-          'INSERT INTO webhook_events (provider, event_id, event_type, processed) VALUES ($1, $2, $3, false)',
-          ['mock', eventId, type]
+      const inserted = await pool.query(
+        'INSERT INTO webhook_events (provider, event_id, event_type, processed) VALUES ($1, $2, $3, false) ON CONFLICT (event_id) DO NOTHING RETURNING id',
+        ['mock', eventId, type || 'unknown']
+      );
+      if (!inserted.rows.length) {
+        const prior = await pool.query(
+          'SELECT processed FROM webhook_events WHERE provider = $1 AND event_id = $2',
+          ['mock', eventId]
         );
-      } catch (err) {
-        if (err.code === '23505') return res.json({ received: true, duplicate: true });
-        throw err;
-      }
-
-      if (type === 'checkout.session.completed' && data.metadata) {
-        await completeWebhookPayment({
-          provider: 'mock',
-          invoiceId: data.metadata.invoiceId,
-          customerId: data.metadata.customerId,
-          amount: data.amount || 0,
-          currency: PAYMENT_CURRENCY,
-          intentId: data.id
-        });
+        if (prior.rows[0] && prior.rows[0].processed) {
+          return res.json({ received: true, duplicate: true });
+        }
       }
 
       await pool.query(
-        'UPDATE webhook_events SET processed = true, processed_at = NOW() WHERE provider = $1 AND event_id = $2',
+        'UPDATE webhook_events SET attempt_count = attempt_count + 1, last_attempt_at = NOW(), last_error = NULL WHERE provider = $1 AND event_id = $2',
+        ['mock', eventId]
+      );
+
+      if (type === 'checkout.session.completed') {
+        if (!data.metadata || !data.metadata.invoiceId || !data.metadata.customerId) {
+          throw new Error('Completed mock checkout is missing payment metadata');
+        }
+        const result = await completeWebhookPayment({
+          provider: 'mock',
+          invoiceId: data.metadata.invoiceId,
+          customerId: data.metadata.customerId,
+          amount: data.amount,
+          currency: String(data.currency || PAYMENT_CURRENCY).toUpperCase(),
+          intentId: data.id
+        });
+        if (!result.ok) throw new Error(result.reason || 'Mock payment settlement failed');
+      }
+
+      await pool.query(
+        'UPDATE webhook_events SET processed = true, processed_at = NOW(), response_status = 200, last_error = NULL WHERE provider = $1 AND event_id = $2',
         ['mock', eventId]
       );
       res.json({ received: true });
     } catch (err) {
-      console.error('❌ Mock webhook error:', err.message);
-      res.status(500).json({ error: 'Mock webhook failed' });
+      console.error('Mock webhook processing failed:', err.message);
+      if (eventId) {
+        await pool.query(
+          'UPDATE webhook_events SET response_status = 500, last_error = $3 WHERE provider = $1 AND event_id = $2 AND processed = false',
+          ['mock', eventId, 'Payment webhook processing failed']
+        ).catch(() => {});
+      }
+      res.status(500).json({ error: 'Webhook processing failed; retry is safe' });
     }
   });
 }
