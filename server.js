@@ -27,6 +27,7 @@ const bcrypt = require('bcryptjs');
 const { Pool } = require('pg');
 const { v4: uuidv4 } = require('uuid');
 const dgram = require('dgram');
+const net = require('net');
 const path = require('path');
 const radius = require('radius');
 const { sendDisconnectRequest, sendCoARequest, initCoaSocket, closeCoaSocket } = require('./lib/radius-client');
@@ -42,6 +43,7 @@ const { auditMiddleware, AuditLogger } = require('./lib/audit-logger');
 const { AuthServiceV2, cfg: authV2Cfg, clientIp: authClientIp } = require('./lib/auth-v2');
 const { createAuthV2Router } = require('./routes/auth-v2');
 const { generateInvoiceBuffer } = require('./lib/pdf-invoice');
+const { validateDnsSettings, parseActivityHours } = require('./lib/dns-activity');
 const { TenantContext } = require('./lib/tenant-middleware');
 const WalletService = require('./lib/wallet-service');
 const { tenantScopedEnvironment } = require('./lib/automation/tenant-scope');
@@ -1601,6 +1603,159 @@ app.post('/api/vouchers/redeem', authenticateToken, requireRole('customer'), asy
     res.status(500).json({ error: 'Voucher redemption failed' });
   } finally {
     client.release();
+  }
+});
+
+// ===========================================================================
+function getDnsSyslogPort() {
+  const value = Number.parseInt(process.env.DNS_SYSLOG_PORT || '5514', 10);
+  return Number.isInteger(value) && value >= 1024 && value <= 65535 ? value : 5514;
+}
+
+function getDnsSyslogAdvertiseHost() {
+  const host = String(process.env.DNS_SYSLOG_ADVERTISE_HOST || '').trim();
+  if (!host || host.length > 253) return null;
+  if (net.isIP(host) === 4) return host;
+  const hostnamePattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$/i;
+  return hostnamePattern.test(host) ? host : null;
+}
+
+// DNS ACTIVITY MONITORING — DNS lookups, not full browsing history
+// ===========================================================================
+app.get('/api/network/dns-settings', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT enabled, retention_days, updated_at FROM tenant_dns_settings WHERE tenant_id = $1',
+      [req.tenant.id]
+    );
+    const row = result.rows[0] || { enabled: false, retention_days: 7, updated_at: null };
+    res.json({
+      enabled: row.enabled,
+      retentionDays: row.retention_days,
+      updatedAt: row.updated_at,
+      syslogPort: getDnsSyslogPort(),
+      syslogAdvertiseHost: getDnsSyslogAdvertiseHost()
+    });
+  } catch (err) {
+    console.error('DNS settings lookup failed:', err);
+    res.status(500).json({ error: 'Failed to fetch DNS monitoring settings' });
+  }
+});
+
+app.put('/api/network/dns-settings', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  const validation = validateDnsSettings(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  try {
+    const { enabled, retentionDays } = validation.value;
+    const result = await pool.query(`
+      INSERT INTO tenant_dns_settings (tenant_id, enabled, retention_days, updated_by, updated_at)
+      VALUES ($1, $2, $3, $4, NOW())
+      ON CONFLICT (tenant_id) DO UPDATE SET
+        enabled = EXCLUDED.enabled,
+        retention_days = EXCLUDED.retention_days,
+        updated_by = EXCLUDED.updated_by,
+        updated_at = NOW()
+      RETURNING enabled, retention_days, updated_at
+    `, [req.tenant.id, enabled, retentionDays, req.user.id]);
+    await pool.query(`
+      INSERT INTO audit_log
+        (actor_type, actor_id, actor_username, action, entity_type, tenant_id, new_values)
+      VALUES ('admin', $1, $2, 'dns_monitoring_settings_updated', 'dns_monitoring', $3, $4::jsonb)
+    `, [req.user.id, req.user.username || null, req.tenant.id,
+      JSON.stringify({ enabled, retentionDays })]);
+    res.json({
+      enabled: result.rows[0].enabled,
+      retentionDays: result.rows[0].retention_days,
+      updatedAt: result.rows[0].updated_at,
+      syslogPort: getDnsSyslogPort(),
+      syslogAdvertiseHost: getDnsSyslogAdvertiseHost()
+    });
+  } catch (err) {
+    console.error('DNS settings update failed:', err);
+    res.status(500).json({ error: 'Failed to update DNS monitoring settings' });
+  }
+});
+
+app.get('/api/network/dns-activity', authenticateToken, requireStaff, async (req, res) => {
+  const hours = parseActivityHours(req.query.hours, 24);
+  if (hours === null) return res.status(400).json({ error: 'hours must be between 1 and 720' });
+  const search = String(req.query.search || '').trim().slice(0, 120);
+  const customerId = req.query.customerId ? String(req.query.customerId) : null;
+  const deviceId = req.query.deviceId ? String(req.query.deviceId) : null;
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  if (customerId && !uuidPattern.test(customerId)) return res.status(400).json({ error: 'Invalid customerId' });
+  if (deviceId && !uuidPattern.test(deviceId)) return res.status(400).json({ error: 'Invalid deviceId' });
+
+  try {
+    const settingsResult = await pool.query(
+      'SELECT enabled, retention_days FROM tenant_dns_settings WHERE tenant_id = $1',
+      [req.tenant.id]
+    );
+    const settings = settingsResult.rows[0] || { enabled: false, retention_days: 7 };
+    const effectiveHours = Math.min(hours, Number(settings.retention_days) * 24);
+    const params = [req.tenant.id, effectiveHours, search, customerId, deviceId];
+    const filter = `
+      e.tenant_id = $1
+      AND e.event_at >= NOW() - ($2::int * INTERVAL '1 hour')
+      AND ($3 = '' OR e.domain ILIKE '%' || $3 || '%'
+           OR e.client_ip::text ILIKE '%' || $3 || '%'
+           OR COALESCE(c.username, '') ILIKE '%' || $3 || '%'
+           OR d.name ILIKE '%' || $3 || '%')
+      AND ($4::uuid IS NULL OR matched.customer_id = $4::uuid)
+      AND ($5::uuid IS NULL OR e.device_id = $5::uuid)
+    `;
+    const base = `
+      FROM dns_query_events e
+      JOIN mikrotik_devices d ON d.id = e.device_id AND d.tenant_id = e.tenant_id
+      LEFT JOIN LATERAL (
+        SELECT s.customer_id
+        FROM sessions s
+        WHERE s.tenant_id = e.tenant_id AND s.device_id = e.device_id
+          AND s.framed_ip_address = e.client_ip
+          AND s.start_time <= e.event_at
+          AND (s.stop_time IS NULL OR s.stop_time >= e.event_at)
+        ORDER BY s.start_time DESC
+        LIMIT 1
+      ) matched ON TRUE
+      LEFT JOIN customers c ON c.id = matched.customer_id AND c.tenant_id = e.tenant_id
+      WHERE ${filter}
+    `;
+    const [events, topDomains, summary] = await Promise.all([
+      pool.query(`
+        SELECT e.id, e.event_at, e.client_ip::text AS client_ip, e.domain, e.query_type,
+               e.query_id, d.id AS device_id, d.name AS device_name,
+               matched.customer_id, c.username
+        ${base}
+        ORDER BY e.event_at DESC
+        LIMIT 500
+      `, params),
+      pool.query(`
+        SELECT e.domain, COUNT(*)::int AS query_count,
+               COUNT(DISTINCT e.client_ip)::int AS unique_clients,
+               MAX(e.event_at) AS last_seen
+        ${base}
+        GROUP BY e.domain
+        ORDER BY query_count DESC, e.domain ASC
+        LIMIT 25
+      `, params),
+      pool.query(`
+        SELECT COUNT(*)::int AS total_queries,
+               COUNT(DISTINCT e.domain)::int AS unique_domains,
+               COUNT(DISTINCT e.client_ip)::int AS unique_clients
+        ${base}
+      `, params)
+    ]);
+    res.json({
+      enabled: settings.enabled,
+      retentionDays: Number(settings.retention_days),
+      hours: effectiveHours,
+      events: events.rows,
+      topDomains: topDomains.rows,
+      summary: summary.rows[0]
+    });
+  } catch (err) {
+    console.error('DNS activity lookup failed:', err);
+    res.status(500).json({ error: 'Failed to fetch DNS activity' });
   }
 });
 
