@@ -267,6 +267,7 @@ export interface NetworkTelemetryStats {
   receivedFlows: number;
   storedFlows: number;
   duplicateFlows: number;
+  queueDrops: number;
   lastReceivedAt?: string | null;
   lastError?: string | null;
 }
