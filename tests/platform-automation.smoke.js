@@ -52,7 +52,7 @@ async function call(method, path, req = {}) {
   return res;
 }
 (async () => {
-  assert.equal(safeError('Authorization: Bearer abc123'), 'Bearer [redacted]');
+  assert.equal(safeError('Authorization: Bearer abc123'), 'Authorization: Bearer [redacted]');
   assert.equal(safeError('{\"token\":\"secret-value\"}'), '{\"token\":\"[redacted]\"}');
 
   const summary = await call('GET', '/automation/summary');
