@@ -13,6 +13,22 @@ jobs:
   smoke-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: latencybill_test
+          POSTGRES_USER: latencybill
+          POSTGRES_PASSWORD: latencybill
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U latencybill -d latencybill_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://latencybill:latencybill@localhost:5432/latencybill_test
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
