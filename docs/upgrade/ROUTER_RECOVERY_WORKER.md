@@ -37,3 +37,11 @@ No production router command is issued by the worker; only the original authenti
 ## Guided configuration audit
 
 Guided router configuration mutations are also recorded in the tenant's router operation history. The audit stores the section, operation, RouterOS item identifier, allowlisted scalar attributes, actor, and linked pre-change backup/automatic rollback job IDs when applicable. Free-text `comment` values are deliberately omitted from the audit to avoid persisting arbitrary text that could contain sensitive information. Existing snapshot-before-change and timed rollback behavior remains in place.
+
+## Read-only firmware maintenance inventory
+
+The tenant-facing Router maintenance page exposes a read-only fleet inventory at `/network/maintenance`. It checks at most three routers concurrently and caps one report at 200 devices. The endpoint is tenant-scoped and returns only router identity, connectivity, installed/latest RouterOS version, update channel, update availability and bounded error details. Encrypted API credentials are loaded internally for connection setup and are never returned in the inventory response.
+
+The report can be exported as CSV from the browser. It is generated on demand and is not persisted as a historical snapshot. An unreachable router or an incomplete RouterOS update response is marked for review; the UI does not assume that missing version data means an update is available.
+
+This stage does not change update channels, install packages, reboot routers or schedule maintenance. Compatibility decisions and scheduled maintenance require a separate approval workflow with per-router preflight checks, backup validation, maintenance windows, explicit operator approval and durable recovery tracking.
