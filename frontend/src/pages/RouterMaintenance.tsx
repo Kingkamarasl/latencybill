@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, RefreshCw, Search, Wifi, WifiOff } from 'lucide-react';
 import {
   getRouterFirmwareInventory, listDevices, listRouterMaintenanceWindows,
-  createRouterMaintenanceWindow, cancelRouterMaintenanceWindow
+  createRouterMaintenanceWindow, cancelRouterMaintenanceWindow, approveRouterMaintenanceWindow
 } from '@/lib/api';
 import type {
   Device, RouterFirmwareInventory, RouterFirmwareInventoryItem,
@@ -115,6 +115,22 @@ export default function RouterMaintenance() {
       setWindowError(err.response?.data?.error || 'Could not create maintenance plan.');
     } finally {
       setSavingWindow(false);
+    }
+  }
+
+  async function approveWindow(id: string) {
+    if (!confirm('Approve this maintenance window? Approval does not execute router commands yet.')) return;
+    setWindowBusyId(id);
+    setWindowError('');
+    setWindowSuccess('');
+    try {
+      await approveRouterMaintenanceWindow(id);
+      await loadMaintenanceWindows();
+      setWindowSuccess('Administrator approval recorded. Router execution remains disabled until the execution worker is implemented and enabled.');
+    } catch (err: any) {
+      setWindowError(err.response?.data?.error || 'Could not approve maintenance plan.');
+    } finally {
+      setWindowBusyId(null);
     }
   }
 
@@ -273,6 +289,11 @@ export default function RouterMaintenance() {
                     </div>
                     <div className="flex items-center gap-2">
                       <span className={`rounded-full px-2 py-1 text-xs ${window.status === 'planned' ? 'bg-blue-50 text-blue-700' : 'bg-gray-100 text-gray-600'}`}>{window.status}</span>
+                      <span className={`rounded-full px-2 py-1 text-xs ${window.approval_status === 'approved' ? 'bg-green-50 text-green-700' : 'bg-amber-50 text-amber-700'}`}>{window.approval_status || 'pending approval'}</span>
+                      {window.status === 'planned' && window.approval_status !== 'approved' && (
+                        <button type="button" onClick={() => approveWindow(window.id)} disabled={windowBusyId === window.id}
+                          className="text-xs text-blue-700 hover:underline disabled:opacity-50">Approve</button>
+                      )}
                       {window.status === 'planned' && (
                         <button type="button" onClick={() => cancelWindow(window.id)} disabled={windowBusyId === window.id}
                           className="text-xs text-red-600 hover:underline disabled:opacity-50">Cancel</button>
