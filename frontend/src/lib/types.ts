@@ -282,14 +282,29 @@ export interface Payment {
   invoice_number?: string;
 }
 
+export interface VoucherBatch {
+  batch_id: string | null;
+  total_count: number;
+  unused_count: number;
+  disabled_count: number;
+  redeemed_count: number;
+  expired_count: number;
+  face_value_total: number;
+  created_at: string;
+  latest_created_at: string;
+  plan_name?: string | null;
+  currency: string;
+}
+
 export interface Voucher {
   id: string;
   code: string;
   plan_id: string;
   amount_paid: number;
   currency: string;
-  status: string;
+  status: 'unused' | 'disabled' | 'redeemed' | 'expired' | string;
   expires_at?: string | null;
+  disabled_at?: string | null;
   max_uses: number;
   used_count: number;
   redeemed_by?: string | null;
