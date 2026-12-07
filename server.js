@@ -41,6 +41,7 @@ const { createAuthV2Router } = require('./routes/auth-v2');
 const { generateInvoiceBuffer } = require('./lib/pdf-invoice');
 const { TenantContext } = require('./lib/tenant-middleware');
 const WalletService = require('./lib/wallet-service');
+const { tenantScopedEnvironment } = require('./lib/automation/tenant-scope');
 const SupportService = require('./lib/support-service');
 const FeatureFlags = require('./lib/feature-flags');
 const { EnrollmentService, generateRouterSecret, generateApiPassword, createRateLimiter } = require('./lib/enrollment-service');
@@ -3016,14 +3017,41 @@ app.get('/api/devices/:id/terminal-sessions', authenticateToken, requireStaff, n
 // EXPIRY CRON (manual trigger)
 // ===========================================================================
 app.post('/api/expiry-cron', authenticateToken, requireRole('admin'), async (req, res) => {
+  const tenantId = req.tenant && req.tenant.id;
+  if (!tenantId) {
+    return res.status(403).json({ error: 'A valid tenant context is required to run expiry automation' });
+  }
+
   try {
-    const { execFileSync } = require('child_process');
+    const { execFile } = require('child_process');
     const scriptPath = require('path').join(__dirname, 'scripts', 'expiry-cron.js');
-    execFileSync('node', [scriptPath], { stdio: 'pipe', timeout: 30000, encoding: 'utf8' });
-    res.json({ success: true, message: 'Expiry cron executed' });
+
+    // The API is tenant-admin accessible, so it must never inherit the
+    // CLI's trusted all-tenant mode. Pass the authenticated tenant explicitly.
+    const result = await new Promise((resolve, reject) => {
+      execFile('node', [scriptPath], {
+        env: tenantScopedEnvironment(process.env, tenantId),
+        timeout: 30000,
+        maxBuffer: 1024 * 1024,
+        encoding: 'utf8'
+      }, (err, stdout, stderr) => {
+        if (err) {
+          err.stdout = stdout;
+          err.stderr = stderr;
+          return reject(err);
+        }
+        resolve({ stdout, stderr });
+      });
+    });
+
+    res.json({
+      success: true,
+      message: 'Expiry automation executed for this tenant',
+      output: result.stdout
+    });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Expiry cron failed: ' + err.message });
+    console.error('Tenant expiry automation failed:', err.message, err.stderr || '');
+    res.status(500).json({ error: 'Expiry automation failed. Check the server automation logs.' });
   }
 });
 
