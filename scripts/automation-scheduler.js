@@ -11,9 +11,15 @@ async function main() {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 2 });
   try {
-    const active = await pool.query(\`\n      SELECT id, status, available_at\n      FROM automation_jobs\n      WHERE job_key = 'expiry_cron' AND status IN ('queued', 'running')\n      ORDER BY created_at ASC\n      LIMIT 1\n    \`);
+    const active = await pool.query(`
+      SELECT id, status, available_at
+      FROM automation_jobs
+      WHERE job_key = 'expiry_cron' AND status IN ('queued', 'running')
+      ORDER BY created_at ASC
+      LIMIT 1
+    `);
     if (active.rows[0]) {
-      console.log(\`Expiry automation already has active job \${active.rows[0].id} (\${active.rows[0].status}); skipping enqueue\`);
+      console.log(`Expiry automation already has active job ${active.rows[0].id} (${active.rows[0].status}); skipping enqueue`);
       return active.rows[0];
     }
 
@@ -28,6 +34,7 @@ async function main() {
       maxAttempts: 3
     });
     console.log(`Expiry automation job ${job.id} is ${job.status} (scheduled ${job.available_at})`);
+    return job;
   } finally {
     await pool.end();
   }
