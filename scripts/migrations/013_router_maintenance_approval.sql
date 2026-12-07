@@ -2,7 +2,10 @@
 -- Additive only. This migration does not enqueue jobs or contact routers.
 --
 -- rollback (after stopping application writes):
---   ALTER TABLE router_maintenance_tasks DROP COLUMN IF EXISTS execution_finished_at;\n  ALTER TABLE router_maintenance_tasks DROP COLUMN IF EXISTS execution_started_at;\n  ALTER TABLE router_maintenance_tasks DROP COLUMN IF EXISTS execution_result;\n  ALTER TABLE router_maintenance_tasks DROP COLUMN IF EXISTS execution_error;
+--   ALTER TABLE router_maintenance_tasks DROP COLUMN IF EXISTS execution_finished_at;
+--   ALTER TABLE router_maintenance_tasks DROP COLUMN IF EXISTS execution_started_at;
+--   ALTER TABLE router_maintenance_tasks DROP COLUMN IF EXISTS execution_result;
+--   ALTER TABLE router_maintenance_tasks DROP COLUMN IF EXISTS execution_error;
 --   ALTER TABLE router_maintenance_tasks DROP COLUMN IF EXISTS execution_status;
 --   ALTER TABLE router_maintenance_tasks DROP COLUMN IF EXISTS operation_id;
 --   ALTER TABLE router_maintenance_windows DROP COLUMN IF EXISTS approved_at;
