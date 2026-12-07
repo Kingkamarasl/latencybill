@@ -1634,7 +1634,7 @@ app.get('/api/portal/:subdomain/config', async (req, res) => {
              COALESCE(s.allowed_login_origins, ARRAY[]::text[]) AS allowed_login_origins
       FROM tenants t
       LEFT JOIN tenant_portal_settings s ON s.tenant_id = t.id
-      WHERE t.subdomain = $1
+      WHERE t.subdomain = $1 AND t.is_active = TRUE AND t.subscription_status = 'active'
       LIMIT 1
     `, [String(req.params.subdomain || '').toLowerCase()]);
     if (!result.rows.length || !result.rows[0].enabled) {
