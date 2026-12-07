@@ -11,6 +11,12 @@ async function main() {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 2 });
   try {
+    const active = await pool.query(\`\n      SELECT id, status, available_at\n      FROM automation_jobs\n      WHERE job_key = 'expiry_cron' AND status IN ('queued', 'running')\n      ORDER BY created_at ASC\n      LIMIT 1\n    \`);
+    if (active.rows[0]) {
+      console.log(\`Expiry automation already has active job \${active.rows[0].id} (\${active.rows[0].status}); skipping enqueue\`);
+      return active.rows[0];
+    }
+
     const now = new Date();
     now.setUTCMinutes(0, 0, 0);
     const hourKey = now.toISOString().slice(0, 13);
