@@ -1,10 +1,12 @@
-# Network activity monitoring — NetFlow v5 foundation
+# Network activity monitoring — NetFlow v5/v9/IPFIX foundation
 
 ## What this increment provides
 
-LatencyBill can optionally receive MikroTik RouterOS Traffic-Flow exports using NetFlow v5 over UDP. The collector:
+LatencyBill can optionally receive MikroTik RouterOS Traffic-Flow exports using NetFlow v5, NetFlow v9 and IPFIX over UDP. The collector:
 
-- accepts IPv4 NetFlow v5 datagrams only;
+- accepts NetFlow v5, NetFlow v9 and IPFIX datagrams over IPv4 UDP;
+- learns v9/IPFIX templates and decodes supported standard fields, including IPv4/IPv6 endpoints, ports, protocol, interfaces, packet/byte counters and common flow timestamps;
+- isolates template IDs by protocol version and expires cached templates after one hour without refresh;
 - validates packet version, record count, datagram length and timestamps;
 - accepts exporters only when the UDP source address uniquely matches an active router's registered `ip_address` or `wg_tunnel_ip`;
 - attributes a flow to a customer only when one of the flow endpoint IPs matches an active RADIUS session on that same router and tenant;
@@ -13,7 +15,7 @@ LatencyBill can optionally receive MikroTik RouterOS Traffic-Flow exports using 
 - applies tenant scoping to all dashboard API reads;
 - exposes collector status and a generated RouterOS setup script without changing the router automatically.
 
-The collector does not capture packet payloads, decrypt HTTPS, or claim to know the exact website or application. Domain-level visibility requires a separate DNS telemetry stage. NetFlow v9 and IPFIX template decoding, IPv6, DNS event ingestion, retention controls and enforcement are not included in this increment.
+The collector does not capture packet payloads, decrypt HTTPS, or claim to know the exact website or application. Domain-level visibility requires a separate DNS telemetry stage. DNS event ingestion, retention controls and enforcement remain separate follow-up increments. IPv6 endpoints are supported in template-decoded flow records, but the UDP collector itself currently binds IPv4.
 
 ## Configuration
 
@@ -26,7 +28,7 @@ Set the following environment variables on the LatencyBill API host:
 
 Keep the collector disabled until the host firewall and network perimeter are configured. Permit inbound UDP only from the known router exporter addresses. NetFlow v5 is an unauthenticated UDP protocol; matching a router source IP is a useful admission check but is not cryptographic authentication and does not prevent source-IP spoofing by an attacker able to spoof permitted addresses.
 
-The collector uses the existing PostgreSQL database. Run `npm run migrate`; migration `014_network_flow_telemetry.sql` creates the additive `network_flows` table and indexes. No existing billing/session data is rewritten or deleted.
+The collector uses the existing PostgreSQL database. Run `npm run migrate`; migration `014_network_flow_telemetry.sql` creates the additive `network_flows` table and indexes. PostgreSQL `INET` columns store both IPv4 and IPv6 endpoint addresses. No existing billing/session data is rewritten or deleted.
 
 For exporter admission, the UDP source address observed by the API host must match the router's registered `mikrotik_devices.ip_address` or `wg_tunnel_ip`. If the router sends through a different source/NAT address, this first increment will reject it as an unknown exporter; do not weaken the source check globally. Use the WireGuard tunnel path or update the registered router address through the normal admin workflow before enabling export.
 
@@ -57,4 +59,4 @@ Customer attribution is best-effort and occurs at ingest time against the active
 - Do not expose UDP 2055 publicly to the whole internet. Allowlist router exporter source IPs at the host firewall and, where possible, receive exports over WireGuard.
 - Monitor collector counters for malformed packets, unknown exporters and duplicate records.
 - Establish a tenant-configurable data-retention policy before enabling long-running production collection at scale.
-- Next increments: NetFlow v9/IPFIX templates and IPv6, DNS query telemetry with privacy/retention controls, activity dashboard and domain enrichment, then policy enforcement with explicit operator approval and rollback.
+- Template state is held in process memory and is not persisted. After a collector restart, a v9/IPFIX exporter must resend its templates before its data sets can be decoded. Template-based decoding currently handles fixed-length standard fields; variable-length IPFIX fields and enterprise-specific information elements are not decoded. Unsupported/unknown template data sets are ignored safely. Next increments: DNS query telemetry with privacy/retention controls, activity dashboard and domain enrichment, then policy enforcement with explicit operator approval and rollback.
