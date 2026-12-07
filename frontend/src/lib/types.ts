@@ -236,6 +236,45 @@ export type ConfigSectionName =
   | 'interfaces' | 'addresses' | 'firewall' | 'queues'
   | 'dhcp' | 'wireguard' | 'wireguardPeers' | 'capsmanConfigs';
 
+export interface DnsActivitySettings {
+  enabled: boolean;
+  retentionDays: number;
+  updatedAt?: string | null;
+  syslogPort: number;
+  syslogAdvertiseHost?: string | null;
+}
+
+export interface DnsQueryEvent {
+  id: string;
+  event_at: string;
+  client_ip: string;
+  domain: string;
+  query_type: string;
+  query_id?: string | null;
+  device_id: string;
+  device_name: string;
+  customer_id?: string | null;
+  username?: string | null;
+}
+
+export interface DnsActivityResponse {
+  enabled: boolean;
+  retentionDays: number;
+  hours: number;
+  events: DnsQueryEvent[];
+  topDomains: Array<{
+    domain: string;
+    query_count: number;
+    unique_clients: number;
+    last_seen: string;
+  }>;
+  summary: {
+    total_queries: number;
+    unique_domains: number;
+    unique_clients: number;
+  };
+}
+
 export interface Session {
   id: string;
   session_id: string;
