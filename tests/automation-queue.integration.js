@@ -31,8 +31,8 @@ async function main() {
   let collisionRejected = false;
   try {
     await enqueueJob(pool, {
-      jobKey: 'expiry_cron', payload: {}, tenantId: randomUUID(),
-      idempotencyKey: `${prefix}:idempotent`, maxAttempts: 3
+      jobKey: 'expiry_cron', payload: {},
+      idempotencyKey: `${prefix}:idempotent`, maxAttempts: 4
     });
   } catch (_) { collisionRejected = true; }
   if (!collisionRejected) throw new Error('Idempotency collision changed or accepted a different job intent');
