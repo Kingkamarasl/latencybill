@@ -7,7 +7,7 @@
 - First priority: automation
 - Compatibility: preserve existing functionality and customer/business data
 - Base branch: `main`
-- Development branch: `upgrade/automation-foundation`
+- Development branch: `upgrade/automation-stage-1`
 
 ## Safety rules
 
@@ -99,13 +99,21 @@
 - [x] Add a transaction-scoped PostgreSQL advisory-lock helper.
 - [x] Add and register offline smoke tests for lock acquisition, busy locks, rollback, and resource release.
 - [x] Add a GitHub Actions workflow for the automation and full regression suites.
-- [x] Open draft pull request #1 for review without merging.
+- [x] Open draft pull request #2 for Stage 1 review.
 - [x] Run the new lock smoke test locally with Node.js 22; all 14 checks passed.
-- [ ] Obtain a GitHub Actions run result and execute the full existing regression suite.
-- [ ] Integrate the lock helper into the expiry/renewal worker.
-- [ ] Fix API-triggered expiry scope and tenant authorization.
-- [ ] Add idempotent renewal and notification deduplication.
-- [ ] Add and rehearse additive database migrations.
+- [x] Full existing regression suite passed in GitHub Actions run #13 on the previous implementation snapshot.
+- [x] Wallet renewal is protected by a transaction-scoped PostgreSQL advisory lock and customer row lock.
+- [x] Legacy invoiceId-based renewal calls return the prior transaction instead of debiting twice.
+- [x] Stale renewal candidates are rejected after another worker has extended expiry.
+- [x] API-triggered expiry automation now receives the authenticated tenant ID and fails closed without tenant context.
+- [x] WalletService batch renewal requires an explicit tenant ID.
+- [x] Confirm CI after tenant-scope changes: GitHub Actions run #17 passed the full existing regression suite.
+- [x] Add race-safe expiry-notification claims with a 20-hour cooldown and 15-minute lease.
+- [x] Add durable expiry-cron job history with succeeded/failed status and summary JSON.
+- [x] Add migration 009 for automation job history and notification claims, with manual rollback instructions.
+- [x] Add PostgreSQL integration tests for competing notification claims, advisory locks, and job history persistence.
+- [x] GitHub Actions run #58 passed migration 009 on disposable PostgreSQL, notification/advisory-lock integration tests, and the full regression suite.
+- [ ] Rehearse migration 009 against a sanitized copy of an existing installation before production release.
 
 ## Explicitly out of scope until separately approved
 

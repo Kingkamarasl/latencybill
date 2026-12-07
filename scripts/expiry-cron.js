@@ -4,11 +4,10 @@
  * Runs periodically (e.g. hourly) and drives the whole expiry loop:
  *   1. Sweep stale sessions (no Interim-Update for STALE_SESSION_MINUTES —
  *      e.g. a router that crashed without sending Accounting-On)
- *   2. Auto-renew from prepaid wallet (customers with auto_renew=true whose
- *      plan expires within the renewal window): creates a paid invoice and
- *      debits the wallet, extending expiry by 1 month
- *   3. Send expiry warnings (EXPIRY_WARN_DAYS ahead, at most one per 20h
- *      per customer, deduped via notification_log)
+ *   2. Auto-renew from prepaid wallet using one transaction for invoice,
+ *      wallet debit, and expiry extension, protected against concurrent runs
+ *   3. Send expiry warnings (EXPIRY_WARN_DAYS ahead) using durable database
+ *      claims, a lease, and a 20-hour per-customer cooldown
  *   4. Suspend customers past expiry_date + grace_period_days (or with
  *      overdue unpaid invoices) and kick their sessions via RADIUS
  *      Disconnect-Request
@@ -21,10 +20,12 @@
 
 require('dotenv').config();
 const { Pool } = require('pg');
+const { randomUUID } = require('crypto');
 const { sendDisconnectRequest } = require('../lib/radius-client');
 const { decryptSecret } = require('../lib/crypto-service');
 const WalletService = require('../lib/wallet-service');
 const NotificationService = require('../lib/notification-service');
+const { claimNotification, markNotificationSent, markNotificationFailed } = require('../lib/automation/notification-claims');
 
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -77,6 +78,7 @@ async function sweepStaleSessions(now) {
   if (result.rowCount > 0) {
     console.log(`🧹 Closed ${result.rowCount} stale session(s) (no update for ${STALE_SESSION_MINUTES}+ min)`);
   }
+  return result.rowCount;
 }
 
 // ---------------------------------------------------------------------------
@@ -90,7 +92,7 @@ async function autoRenew(now) {
     params.push(TENANT_ID);
   }
   const candidates = await pool.query(`
-    SELECT c.id, c.tenant_id, c.username, c.credit_balance,
+    SELECT c.id, c.tenant_id, c.username, c.credit_balance, c.expiry_date,
            p.id AS plan_id, p.name AS plan_name, p.price, p.currency, p.billing_cycle
     FROM customers c
     JOIN plans p ON c.plan_id = p.id
@@ -111,40 +113,44 @@ async function autoRenew(now) {
       ${tenantFilter}
   `, params);
 
-  let renewed = 0;
+  const stats = { renewed: 0, skipped: 0, failed: 0 };
   for (const c of candidates.rows) {
     try {
-      // Invoice first so the wallet transaction can reference it
-      const invoiceResult = await pool.query(`
-        INSERT INTO invoices (customer_id, plan_id, amount, currency, status, description, issue_date, due_date, tenant_id)
-        VALUES ($1, $2, $3, $4, 'paid', $5, $6, $6, $7)
-        RETURNING id, invoice_number
-      `, [c.id, c.plan_id, c.price, c.currency, `Auto-renewal: ${c.plan_name}`, now, c.tenant_id]);
-      const invoice = invoiceResult.rows[0];
-
+      // The invoice, wallet debit, and expiry extension are committed as one
+      // transaction inside WalletService. A stale candidate from another
+      // worker cannot charge the customer a second time.
       const result = await walletService.renewPlan({
         customerId: c.id,
         planPrice: c.price,
         tenantId: c.tenant_id,
-        invoiceId: invoice.id,
-        billingCycle: c.billing_cycle
+        billingCycle: c.billing_cycle,
+        expectedExpiryDate: c.expiry_date,
+        invoice: {
+          planId: c.plan_id,
+          amount: c.price,
+          currency: c.currency,
+          tenantId: c.tenant_id,
+          description: `Auto-renewal: ${c.plan_name}`,
+          issueDate: now
+        }
       });
 
       if (result.success) {
-        renewed++;
-        console.log(`♻️  Auto-renewed ${c.username} (${invoice.invoice_number}), balance ${result.balanceAfter}`);
+        stats.renewed++;
+        console.log(`♻️  Auto-renewed ${c.username} (${result.invoiceNumber}), balance ${result.balanceAfter}`);
         // A renewal must also lift a pending expiry-based Session-Timeout:
         // the router will re-learn the new deadline on the next re-auth, and
         // the next hourly run of this cron keeps things consistent.
       } else {
-        await pool.query("UPDATE invoices SET status = 'void' WHERE id = $1", [invoice.id]);
+        stats.skipped++;
         console.log(`⚠️  Auto-renew skipped for ${c.username}: ${result.reason}`);
       }
     } catch (err) {
+      stats.failed++;
       console.error(`⚠️  Auto-renew failed for ${c.username}: ${err.message}`);
     }
   }
-  return renewed;
+  return stats;
 }
 
 // ---------------------------------------------------------------------------
@@ -168,18 +174,22 @@ async function sendExpiryWarnings(now) {
       ${tenantFilter}
   `, params);
 
-  let sent = 0;
+  const stats = { sent: 0, skipped: 0, failed: 0 };
   for (const c of expiring.rows) {
+    let claimId = null;
     try {
-      const alreadyWarned = await pool.query(`
-        SELECT 1 FROM notification_log
-        WHERE template = 'expiry_warning'
-          AND recipient_id = $1
-          AND status = 'sent'
-          AND sent_at > $2 - interval '20 hours'
-        LIMIT 1
-      `, [c.id, now]);
-      if (alreadyWarned.rows.length > 0) continue;
+      claimId = await claimNotification(pool, {
+        tenantId: c.tenant_id,
+        recipientId: c.id,
+        template: 'expiry_warning',
+        channel: 'email',
+        leaseMinutes: 15,
+        cooldownHours: 20
+      });
+      if (!claimId) {
+        stats.skipped++;
+        continue;
+      }
 
       await notificationService.sendExpiryWarning({
         customerEmail: c.email,
@@ -188,13 +198,21 @@ async function sendExpiryWarnings(now) {
         recipientId: c.id,
         tenantId: c.tenant_id
       });
-      sent++;
+
+      const finalized = await markNotificationSent(pool, claimId);
+      if (!finalized) throw new Error('Notification claim expired before it could be finalized');
+      stats.sent++;
       console.log(`📧 Expiry warning sent to ${c.username} <${c.email}>`);
     } catch (err) {
+      stats.failed++;
+      if (claimId) {
+        try { await markNotificationFailed(pool, claimId, err); }
+        catch (claimErr) { console.error('⚠️  Could not release notification claim:', claimErr.message); }
+      }
       console.error(`⚠️  Expiry warning failed for ${c.username}: ${err.message}`);
     }
   }
-  return sent;
+  return stats;
 }
 
 // ---------------------------------------------------------------------------
@@ -295,21 +313,50 @@ async function markOverdue(now) {
   if (overdueResult.rows.length > 0) {
     console.log(`📋 Marked ${overdueResult.rows.length} invoice(s) as overdue`);
   }
+  return overdueResult.rows.length;
 }
 
 // ---------------------------------------------------------------------------
 
 async function run() {
-  console.log('⏰ Expiry cron starting at', new Date().toISOString());
   const now = new Date();
+  const runKey = randomUUID();
+  const started = await pool.query(`
+    INSERT INTO automation_job_runs
+      (tenant_id, job_key, scope_key, status, attempt_count, idempotency_key, started_at)
+    VALUES ($1, 'expiry_cron', $2, 'running', 1, $3, $4)
+    RETURNING id
+  `, [TENANT_ID, TENANT_ID || 'all-tenants', runKey, now]);
+  const runId = started.rows[0].id;
 
-  await sweepStaleSessions(now);
-  await autoRenew(now);
-  await sendExpiryWarnings(now);
-  await suspendExpired(now);
-  await markOverdue(now);
+  console.log('⏰ Expiry cron starting at', now.toISOString(), 'run', runId);
+  try {
+    const summary = {
+      staleSessionsClosed: await sweepStaleSessions(now),
+      walletRenewals: await autoRenew(now),
+      expiryWarnings: await sendExpiryWarnings(now),
+      customersSuspended: await suspendExpired(now),
+      invoicesMarkedOverdue: await markOverdue(now)
+    };
 
-  console.log('✅ Expiry cron complete');
+    await pool.query(`
+      UPDATE automation_job_runs
+      SET status = 'succeeded', finished_at = NOW(), result = $2::jsonb,
+          error_message = NULL, updated_at = NOW()
+      WHERE id = $1
+    `, [runId, JSON.stringify(summary)]);
+
+    console.log('✅ Expiry cron complete', JSON.stringify(summary));
+    return summary;
+  } catch (err) {
+    await pool.query(`
+      UPDATE automation_job_runs
+      SET status = 'failed', finished_at = NOW(),
+          error_message = $2, updated_at = NOW()
+      WHERE id = $1
+    `, [runId, String(err.message || err).slice(0, 1000)]);
+    throw err;
+  }
 }
 
 run()

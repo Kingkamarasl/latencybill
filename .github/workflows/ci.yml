@@ -13,6 +13,22 @@ jobs:
   smoke-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: latencybill_test
+          POSTGRES_USER: latencybill
+          POSTGRES_PASSWORD: latencybill
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U latencybill -d latencybill_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://latencybill:latencybill@localhost:5432/latencybill_test
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -23,7 +39,15 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Apply additive migrations to disposable PostgreSQL
+        run: npm run migrate
+      - name: Verify migration status
+        run: node scripts/migrate.js --status
       - name: Run automation lock tests
         run: npm run test:automation
+      - name: Run notification claim tests
+        run: npm run test:notification-claims
+      - name: Run PostgreSQL automation integration tests
+        run: npm run test:automation-db
       - name: Run full regression suite
         run: npm test
