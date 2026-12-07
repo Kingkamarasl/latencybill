@@ -4,6 +4,9 @@ import { type Session } from '@/lib/types';
 import { RefreshCw, Power, BarChart2 } from 'lucide-react';
 
 export default function Sessions() {
+  const role = getAuth()?.user.role || '';
+  const canManage = role === 'admin' || role === 'operator';
+  const canApplyCoA = role === 'admin';
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeOnly, setActiveOnly] = useState(true);
