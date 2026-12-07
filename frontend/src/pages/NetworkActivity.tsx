@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  getNetworkTelemetryStatus, listNetworkFlows, listDevices, listCustomers, getTrafficFlowSetup,
+  getNetworkTelemetryStatus, listNetworkFlows, listDevices, listCustomers, getTrafficFlowSetup, getAuth,
 } from '@/lib/api';
 import type {
   Device, Customer, NetworkFlowRecord, NetworkTelemetryStatus,
@@ -43,6 +43,8 @@ export default function NetworkActivity() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [statusError, setStatusError] = useState('');
+  const canAdmin = getAuth()?.user.role === 'admin';
   const [setupBusy, setSetupBusy] = useState(false);
 
   useEffect(() => {
@@ -55,7 +57,7 @@ export default function NetworkActivity() {
         setCustomers(customerList.data);
       })
       .catch((err) => {
-        if (active) setError(err.response?.data?.error || 'Could not load network telemetry settings');
+        if (active) setStatusError(err.response?.data?.error || 'Could not load network telemetry settings');
       });
     return () => { active = false; };
   }, []);
@@ -64,7 +66,14 @@ export default function NetworkActivity() {
     let active = true;
     setLoading(true);
     setError('');
-    const fromIso = new Date(from).toISOString();
+    const parsedFrom = new Date(from);
+    if (Number.isNaN(parsedFrom.getTime())) {
+      setFlows([]);
+      setError('Choose a valid start date and time.');
+      setLoading(false);
+      return () => { active = false; };
+    }
+    const fromIso = parsedFrom.toISOString();
     listNetworkFlows({
       from: fromIso,
       deviceId: deviceId || undefined,
@@ -122,6 +131,7 @@ export default function NetworkActivity() {
         </div>
       </div>
 
+      {statusError && <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{statusError}</div>}
       {status && !status.enabled && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
           <strong>Telemetry collection is disabled.</strong> Set NETFLOW_ENABLED=true, NETFLOW_PORT=2055 and NETFLOW_ADVERTISED_HOST to a reachable collector IPv4 address, then restart the API service.
@@ -157,14 +167,16 @@ export default function NetworkActivity() {
       <div className="rounded-xl border border-gray-200 bg-white p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <h2 className="font-semibold text-gray-900">Traffic filters</h2>
-          <button
-            type="button"
-            onClick={copyRouterSetup}
-            disabled={!deviceId || setupBusy || !status?.enabled || !status?.advertisedHostConfigured}
-            className="rounded-md bg-blue-600 px-3 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {setupBusy ? 'Preparing…' : 'Copy selected router setup'}
-          </button>
+          {canAdmin && (
+            <button
+              type="button"
+              onClick={copyRouterSetup}
+              disabled={!deviceId || setupBusy || !status?.enabled || !status?.advertisedHostConfigured}
+              className="rounded-md bg-blue-600 px-3 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {setupBusy ? 'Preparing…' : 'Copy selected router setup'}
+            </button>
+          )}
         </div>
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
           <label className="block text-sm font-medium text-gray-700">
