@@ -12,6 +12,19 @@ export interface AuthResponse {
   user: User;
 }
 
+export interface NetworkPolicy {
+  id: string;
+  name: string;
+  description: string;
+  blocked_domains: string[];
+  address_list_name: string;
+  revision: number;
+  is_active: boolean;
+  assigned_customer_count?: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface Customer {
   id: string;
   username: string;
