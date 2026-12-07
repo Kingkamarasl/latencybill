@@ -1,7 +1,7 @@
 import axios, { AxiosError } from 'axios';
 import {
   type User, type Customer, type Plan, type Device, type Session,
-  type Invoice, type Payment, type Voucher, type Reseller, type Stats,
+  type Invoice, type Payment, type Voucher, type SubscriberActivity, type Reseller, type Stats,
   type SupportTicket, type NetworkAlert, type BandwidthSnapshot,
   type DeviceHealth, type WireguardOnboarding,
   type RouterEnrollment, type AdoptionChecklist, type CreateEnrollmentResponse,
@@ -72,6 +72,12 @@ export const getCustomer = (id: string) => api.get<Customer>(`/api/customers/${i
 export const createCustomer = (data: any) => api.post<Customer>('/api/customers', data);
 export const updateCustomer = (id: string, data: any) =>
   api.patch<Customer>(`/api/customers/${id}`, data);
+export const blockCustomer = (id: string, reason?: string) =>
+  api.post(`/api/customers/${id}/block`, { reason });
+export const unblockCustomer = (id: string) =>
+  api.post(`/api/customers/${id}/unblock`);
+export const getCustomerActivity = (id: string) =>
+  api.get<SubscriberActivity>(`/api/customers/${id}/activity`);
 export const disconnectCustomer = (id: string) =>
   api.post(`/api/customers/${id}/disconnect`);
 export const coaCustomer = (id: string, rateLimit: string) =>
@@ -159,7 +165,7 @@ export const revertNow = (jid: string) => api.post<Record<string, unknown>>(`/ap
 export const listTerminalSessions = (id: string) => api.get<TerminalSession[]>(`/api/devices/${id}/terminal-sessions`);
 
 // Sessions
-export const listSessions = (params?: { active?: string }) =>
+export const listSessions = (params?: { active?: string; search?: string }) =>
   api.get<Session[]>('/api/sessions', { params });
 
 // Invoices
