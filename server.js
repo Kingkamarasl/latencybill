@@ -1518,15 +1518,24 @@ app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
       conditions.push(`(v.status = 'expired' OR (v.expires_at IS NOT NULL AND v.expires_at <= NOW()))`);
     } else if (status === 'unused') {
       conditions.push(`v.status = 'unused' AND (v.expires_at IS NULL OR v.expires_at > NOW())`);
-    } else if (status) { conditions.push(`v.status = ${params.length + 1}`); params.push(status); }
+    } else if (status) {
+      conditions.push(`v.status = $${params.length + 1}`);
+      params.push(status);
+    }
     if (batchId) { conditions.push(`v.batch_id = $${params.length + 1}`); params.push(batchId); }
-    if (planId) { conditions.push(`v.plan_id = ${params.length + 1}`); params.push(planId); }
+    if (planId) { conditions.push(`v.plan_id = $${params.length + 1}`); params.push(planId); }
     if (search) {
-      conditions.push(`(v.code ILIKE ${params.length + 1} OR COALESCE(v.batch_id, '') ILIKE ${params.length + 1} OR COALESCE(c.username, '') ILIKE ${params.length + 1})`);
+      conditions.push(`(v.code ILIKE $${params.length + 1} OR COALESCE(v.batch_id, '') ILIKE $${params.length + 1} OR COALESCE(c.username, '') ILIKE $${params.length + 1})`);
       params.push(`%${String(search).trim().slice(0, 100)}%`);
     }
-    if (dateFrom && /^\\d{4}-\\d{2}-\\d{2}$/.test(String(dateFrom))) { conditions.push(`v.created_at >= ${params.length + 1}::date`); params.push(dateFrom); }
-    if (dateTo && /^\\d{4}-\\d{2}-\\d{2}$/.test(String(dateTo))) { conditions.push(`v.created_at < (${params.length + 1}::date + INTERVAL '1 day')`); params.push(dateTo); }
+    if (dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(String(dateFrom))) {
+      conditions.push(`v.created_at >= $${params.length + 1}::date`);
+      params.push(dateFrom);
+    }
+    if (dateTo && /^\d{4}-\d{2}-\d{2}$/.test(String(dateTo))) {
+      conditions.push(`v.created_at < ($${params.length + 1}::date + INTERVAL '1 day')`);
+      params.push(dateTo);
+    }
     if (conditions.length > 0) query += ' AND ' + conditions.join(' AND ');
     query += ' ORDER BY v.created_at DESC';
     const result = await pool.query(query, params);
