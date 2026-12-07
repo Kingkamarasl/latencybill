@@ -204,6 +204,23 @@ export interface RevertJob {
   note?: string;
 }
 
+export interface RouterOperation {
+  id: string;
+  actor_name?: string | null;
+  action: string;
+  parameters: Record<string, string>;
+  status: 'requested' | 'dispatched' | 'succeeded' | 'failed' | 'verified' | 'verification_timeout';
+  result_summary?: Record<string, unknown>;
+  error_message?: string | null;
+  requested_at: string;
+  dispatched_at?: string | null;
+  completed_at?: string | null;
+  verification_attempts?: number | null;
+  verified_version?: string | null;
+  verified_uptime?: string | null;
+  verification_message?: string | null;
+}
+
 export interface TerminalSession {
   id: string;
   started_by_name?: string | null;
