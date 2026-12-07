@@ -1514,7 +1514,11 @@ app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
     `;
     const params = [req.tenant.id];
     const conditions = [];
-    if (status) { conditions.push(`v.status = $${params.length + 1}`); params.push(status); }
+    if (status === 'expired') {
+      conditions.push(`(v.status = 'expired' OR (v.expires_at IS NOT NULL AND v.expires_at <= NOW()))`);
+    } else if (status === 'unused') {
+      conditions.push(`v.status = 'unused' AND (v.expires_at IS NULL OR v.expires_at > NOW())`);
+    } else if (status) { conditions.push(`v.status = ${params.length + 1}`); params.push(status); }
     if (batchId) { conditions.push(`v.batch_id = $${params.length + 1}`); params.push(batchId); }
     if (planId) { conditions.push(`v.plan_id = ${params.length + 1}`); params.push(planId); }
     if (search) {
