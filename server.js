@@ -610,6 +610,10 @@ app.post('/api/customers/:id/access', authenticateToken, requireRole('admin', 'o
     }
 
     const oldStatus = locked.rows[0].status;
+    if (!['active', 'suspended'].includes(oldStatus)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Expired or inactive accounts must be renewed/reactivated through the billing workflow' });
+    }
     const nextStatus = blocked ? 'suspended' : 'active';
     const updated = await client.query(`
       UPDATE customers SET status = $1, updated_at = NOW()
