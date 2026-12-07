@@ -1,7 +1,7 @@
 import axios, { AxiosError } from 'axios';
 import {
   type User, type Customer, type Plan, type Device, type Session,
-  type Invoice, type Payment, type Voucher, type Reseller, type Stats,
+  type Invoice, type Payment, type Voucher, type DnsActivitySettings, type DnsActivityResponse, type Reseller, type Stats,
   type SupportTicket, type NetworkAlert, type BandwidthSnapshot,
   type DeviceHealth, type WireguardOnboarding,
   type RouterEnrollment, type AdoptionChecklist, type CreateEnrollmentResponse,
@@ -157,6 +157,13 @@ export const listRevertJobs = (id: string) => api.get<RevertJob[]>(`/api/devices
 export const confirmRevertJob = (jid: string) => api.post<{ id: string; status: string }>(`/api/revert-jobs/${jid}/confirm`, {});
 export const revertNow = (jid: string) => api.post<Record<string, unknown>>(`/api/revert-jobs/${jid}/revert-now`, {});
 export const listTerminalSessions = (id: string) => api.get<TerminalSession[]>(`/api/devices/${id}/terminal-sessions`);
+
+// DNS activity monitoring
+export const getDnsActivitySettings = () => api.get<DnsActivitySettings>('/api/network/dns-settings');
+export const updateDnsActivitySettings = (data: { enabled: boolean; retentionDays: number }) =>
+  api.put<DnsActivitySettings>('/api/network/dns-settings', data);
+export const getDnsActivity = (params?: { hours?: number; search?: string; customerId?: string; deviceId?: string }) =>
+  api.get<DnsActivityResponse>('/api/network/dns-activity', { params });
 
 // Sessions
 export const listSessions = (params?: { active?: string }) =>
