@@ -1578,9 +1578,8 @@ app.post('/api/vouchers/batches/:batchId/action', authenticateToken, requireRole
     await client.query(`
       INSERT INTO audit_log
         (actor_type, actor_id, actor_username, action, entity_type, tenant_id, new_values)
-      VALUES ($1, $2, $3, $4, 'voucher_batch', $5, $6::jsonb)
+      VALUES ('admin', $1, $2, $3, 'voucher_batch', $4, $5::jsonb)
     `, [
-      req.user.role === 'admin' ? 'admin' : 'admin',
       req.user.id, req.user.username || null, 'voucher_batch_' + action,
       req.tenant.id, JSON.stringify({ batchId, affectedCount: result.rowCount })
     ]);
