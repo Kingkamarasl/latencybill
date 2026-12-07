@@ -435,7 +435,7 @@ export default function DeviceDetailPage() {
                     <div>Status: <strong>{String(actionResult.data.status || 'Unknown')}</strong></div>
                     <div>Update channel: <strong>{String(actionResult.data.channel || 'Not reported')}</strong></div>
                     <div>Update available: <strong>{actionResult.data.updateAvailable === true ? 'Yes' : actionResult.data.updateAvailable === false ? 'No' : 'Unknown'}</strong></div>
-                    {Boolean(actionResult.data.message) && <div className="sm:col-span-2">{String(actionResult.data.message)}</div>
+                    {Boolean(actionResult.data.message) && <div className="sm:col-span-2">{String(actionResult.data.message)}</div>}
                     {actionResult.data.partial === true && <div className="sm:col-span-2 text-amber-700">Some firmware inventory fields could not be read.</div>}
                   </div>
                 ) : (
