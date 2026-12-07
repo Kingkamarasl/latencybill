@@ -26,7 +26,7 @@ function registerPlatformAutomationRoutes(router, { pool, auditService, guards }
   const readLimiter = createRateLimiter({ windowMs: 60000, max: 60, message: 'Too many automation-console requests — slow down' });
 
   router.get('/automation/summary', readLimiter, requireStaffSession, requirePerm('jobs.view'), wrap(async (_req, res) => {
-    const [totals, recentFailures, byJob] = await Promise.all([
+    const [totals, recentFailures, byJob, queueTotals] = await Promise.all([
       pool.query(`
         SELECT
           COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours')::int AS runs_24h,
@@ -52,11 +52,20 @@ function registerPlatformAutomationRoutes(router, { pool, auditService, guards }
         FROM automation_job_runs
         GROUP BY job_key
         ORDER BY job_key
+      `),
+      pool.query(`
+        SELECT
+          COUNT(*) FILTER (WHERE status = 'queued')::int AS queued,
+          COUNT(*) FILTER (WHERE status = 'running')::int AS running,
+          COUNT(*) FILTER (WHERE status = 'dead')::int AS dead,
+          MIN(available_at) FILTER (WHERE status = 'queued') AS oldest_queued_at
+        FROM automation_jobs
       `)
     ]);
 
     res.json({
       metrics: totals.rows[0],
+      queue: queueTotals.rows[0],
       recentFailures: recentFailures.rows.map((row) => ({ ...row, error_message: safeError(row.error_message) })),
       byJob: byJob.rows
     });
@@ -113,6 +122,27 @@ function registerPlatformAutomationRoutes(router, { pool, auditService, guards }
       ? Buffer.from(`${new Date(last.created_at).toISOString()}|${last.id}`).toString('base64url')
       : null;
     res.json({ jobs, nextCursor });
+  }));
+
+
+  router.get('/automation/queue', readLimiter, requireStaffSession, requirePerm('jobs.view'), wrap(async (req, res) => {
+    const status = req.query.status ? String(req.query.status) : null;
+    const limit = req.query.limit === undefined ? 25 : Number(req.query.limit);
+    if (status && !new Set(['queued', 'running', 'succeeded', 'dead']).has(status)) {
+      return res.status(400).json({ error: 'Invalid queue status filter' });
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return res.status(400).json({ error: 'limit must be between 1 and 100' });
+    }
+    const result = await pool.query(`
+      SELECT id, tenant_id, job_key, status, attempt_count, max_attempts,
+             available_at, lease_expires_at, locked_by, last_error, created_at, updated_at
+      FROM automation_jobs
+      WHERE ($1::text IS NULL OR status = $1)
+      ORDER BY created_at DESC, id DESC
+      LIMIT $2
+    `, [status, limit]);
+    res.json({ jobs: result.rows.map((job) => ({ ...job, last_error: safeError(job.last_error) })) });
   }));
 
   router.get('/automation/jobs/:id', readLimiter, requireStaffSession, requirePerm('jobs.view'), wrap(async (req, res) => {
