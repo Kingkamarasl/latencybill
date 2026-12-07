@@ -44,6 +44,17 @@ async function storeMessage(message, sourceAddress) {
   stored++;
 }
 
+async function cleanupExpiredEvents() {
+  const result = await pool.query(`
+    DELETE FROM dns_query_events e
+    WHERE e.event_at < NOW() - make_interval(days => COALESCE(
+      (SELECT s.retention_days FROM tenant_dns_settings s WHERE s.tenant_id = e.tenant_id),
+      7
+    )::int)
+  `);
+  if (result.rowCount) console.log(`Purged ${result.rowCount} expired DNS event(s)`);
+}
+
 socket.on('message', (buffer, remote) => {
   received++;
   if (pending >= MAX_PENDING || buffer.length > 8192) {
@@ -55,7 +66,8 @@ socket.on('message', (buffer, remote) => {
     dropped++;
     return;
   }
-  const messages = buffer.toString('utf8').split(/\r?\n/).filter(Boolean);
+  const messages = buffer.toString('utf8').split(/\r?\n/).filter(Boolean).slice(0, 20);
+  if (!messages.length) return;
   pending++;
   Promise.all(messages.map((message) => storeMessage(message, sourceAddress)))
     .catch((err) => {
@@ -72,7 +84,9 @@ socket.on('error', (err) => {
 
 socket.bind(PORT, HOST, () => {
   console.log(`MikroTik DNS syslog listener bound to ${HOST}:${PORT}/udp`);
+  cleanupExpiredEvents().catch((err) => console.error('DNS retention cleanup failed:', err.message));
 });
+setInterval(() => cleanupExpiredEvents().catch((err) => console.error('DNS retention cleanup failed:', err.message)), 60 * 60 * 1000).unref();
 
 async function shutdown() {
   socket.close(async () => {
