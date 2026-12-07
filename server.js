@@ -1612,11 +1612,11 @@ app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
     `;
     const params = [req.tenant.id];
     const conditions = [];
-    if (status) { conditions.push(`v.status = ${params.length + 1}`); params.push(String(status)); }
-    if (batchId) { conditions.push(`v.batch_id = ${params.length + 1}`); params.push(String(batchId).slice(0, 100)); }
-    if (planId) { conditions.push(`v.plan_id = ${params.length + 1}`); params.push(String(planId)); }
+    if (status) { conditions.push(`v.status = $${params.length + 1}`); params.push(String(status)); }
+    if (batchId) { conditions.push(`v.batch_id = $${params.length + 1}`); params.push(String(batchId).slice(0, 100)); }
+    if (planId) { conditions.push(`v.plan_id = $${params.length + 1}`); params.push(String(planId)); }
     if (search) {
-      conditions.push(`(v.code ILIKE ${params.length + 1} OR COALESCE(v.batch_id, '') ILIKE ${params.length + 1} OR COALESCE(c.username, '') ILIKE ${params.length + 1})`);
+      conditions.push(`(v.code ILIKE $${params.length + 1} OR COALESCE(v.batch_id, '') ILIKE $${params.length + 1} OR COALESCE(c.username, '') ILIKE $${params.length + 1})`);
       params.push('%' + String(search).slice(0, 80) + '%');
     }
     if (conditions.length > 0) query += ' AND ' + conditions.join(' AND ');
