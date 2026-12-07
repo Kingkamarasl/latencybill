@@ -39,7 +39,7 @@ async function main() {
       } catch (error) {
         failed += 1;
         // Do not print provider payloads or credentials; the database stores a generic diagnostic.
-        console.error(`Stripe webhook retry failed for ${record.event_id}: ${String(error.message || error).slice(0, 300)}`);
+        console.error(`Stripe webhook retry failed for ${record.event_id}: ${String(error.code || error.type || 'provider_or_settlement_error').slice(0, 100)}`);
       }
     }
 
