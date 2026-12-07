@@ -9,10 +9,12 @@ function csvCell(value: unknown): string {
 }
 
 function exportInventory(inventory: RouterFirmwareInventory) {
-  const headers = ['Router', 'IP address', 'Model', 'Reachable', 'Installed version', 'Latest version', 'Channel', 'Update available', 'Status', 'Error', 'Checked at'];
+  const headers = ['Router', 'IP address', 'Model', 'Reachable', 'Installed version', 'Latest version', 'Channel', 'Architecture', 'Board', 'RouterBOOT current', 'RouterBOOT upgrade', 'RouterBOOT update available', 'Update available', 'Status', 'Error', 'Checked at'];
   const rows = inventory.devices.map((item) => [
     item.name, item.ipAddress, item.model, item.reachable ? 'yes' : 'no',
-    item.installedVersion, item.latestVersion, item.channel,
+    item.installedVersion, item.latestVersion, item.channel, item.architecture, item.boardName,
+    item.routerboardCurrentFirmware, item.routerboardUpgradeFirmware,
+    item.routerboardFirmwareUpdateAvailable == null ? 'unknown' : item.routerboardFirmwareUpdateAvailable ? 'yes' : 'no',
     item.updateAvailable === null || item.updateAvailable === undefined ? 'unknown' : item.updateAvailable ? 'yes' : 'no',
     item.status, item.error || item.message, item.checkedAt
   ]);
@@ -152,6 +154,7 @@ export default function RouterMaintenance() {
                   <th className="px-4 py-3">Installed</th>
                   <th className="px-4 py-3">Latest</th>
                   <th className="px-4 py-3">Channel</th>
+                  <th className="px-4 py-3">RouterBOOT</th>
                   <th className="px-4 py-3">Update status</th>
                   <th className="px-4 py-3">Checked</th>
                 </tr>
@@ -166,6 +169,10 @@ export default function RouterMaintenance() {
                     <td className="px-4 py-3 font-mono text-xs text-gray-700">{item.installedVersion || '—'}</td>
                     <td className="px-4 py-3 font-mono text-xs text-gray-700">{item.latestVersion || '—'}</td>
                     <td className="px-4 py-3 text-gray-600">{item.channel || 'Unknown'}</td>
+                    <td className="px-4 py-3 text-xs text-gray-600">
+                      {item.routerboardCurrentFirmware || '—'}
+                      {item.routerboardUpgradeFirmware && <div className={item.routerboardFirmwareUpdateAvailable ? 'text-amber-700' : 'text-gray-400'}>Target {item.routerboardUpgradeFirmware}{item.routerboardFirmwareUpdateAvailable ? ' · update available' : ''}</div>}
+                    </td>
                     <td className="px-4 py-3">
                       <Status item={item} />
                       {item.error && <div className="mt-1 max-w-xs text-xs text-red-600">{item.error}</div>}
