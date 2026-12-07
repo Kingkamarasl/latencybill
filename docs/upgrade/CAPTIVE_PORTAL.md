@@ -24,22 +24,21 @@ The hotspot's local `login.html` must redirect to the hosted URL and pass throug
 <head><meta charset="utf-8"><title>Connecting…</title></head>
 <body>
 <p>Opening the Wi-Fi sign-in page…</p>
-<script>
-  const params = new URLSearchParams({
-    'link-login-only': '$(link-login-only)',
-    'link-orig': '$(link-orig)',
-    'username': '$(username)',
-    'error': '$(error)',
-    'chap-id': '$(chap-id)',
-    'chap-challenge': '$(chap-challenge)'
-  });
-  window.location.replace(
-    'https://YOUR-LATENCYBILL-HOST/portal/YOUR-TENANT-SUBDOMAIN?' + params.toString()
-  );
-</script>
+<form id="portal-redirect" method="get"
+      action="https://YOUR-LATENCYBILL-HOST/portal/YOUR-TENANT-SUBDOMAIN">
+  <input type="hidden" name="link-login-only" value="$(link-login-only)">
+  <input type="hidden" name="link-orig" value="$(link-orig)">
+  <input type="hidden" name="username" value="$(username)">
+  <input type="hidden" name="error" value="$(error)">
+  <input type="hidden" name="chap-id" value="$(chap-id)">
+  <input type="hidden" name="chap-challenge" value="$(chap-challenge)">
+</form>
+<script>document.getElementById('portal-redirect').submit();</script>
 </body>
 </html>
 ```
+
+Before authentication, add the hosted portal hostname (and any logo/background CDN hostnames) to the MikroTik Hotspot walled-garden allowlist. Otherwise clients cannot load the external page or its assets while they are still captive. Do not allowlist broad wildcard domains.
 
 Configure a valid HTTPS certificate for the Hotspot router and use the RouterOS HTTPS login method. The current hosted page intentionally does not calculate an HTTP-CHAP response; if RouterOS sends a CHAP challenge, the page asks the operator to configure HTTPS/PAP-compatible login rather than submitting an incorrect password response. Do not use an unencrypted public Wi-Fi login.
 
