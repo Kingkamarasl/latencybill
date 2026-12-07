@@ -37,6 +37,10 @@ export default function CustomerActivity() {
 
   async function toggleAccess() {
     if (!data) return;
+    if (!['active', 'suspended'].includes(data.customer.status)) {
+      setError('This account must be renewed/reactivated through billing before access can be changed.');
+      return;
+    }
     const blocked = data.customer.status === 'active';
     if (!confirm(blocked ? 'Block this subscriber and disconnect active sessions?' : 'Unblock this subscriber?')) return;
     try {
@@ -65,7 +69,7 @@ export default function CustomerActivity() {
         </div>
         <div className="flex gap-2">
           <button onClick={() => void load()} className="inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><RefreshCw className="h-4 w-4" /> Refresh</button>
-          <button onClick={() => void toggleAccess()} className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium ${customer.status === 'active' ? 'bg-red-600 text-white' : 'bg-emerald-600 text-white'}`}><Power className="h-4 w-4" /> {customer.status === 'active' ? 'Block account' : 'Unblock account'}</button>
+          <button onClick={() => void toggleAccess()} disabled={!['active', 'suspended'].includes(customer.status)} className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-40 ${customer.status === 'active' ? 'bg-red-600 text-white' : 'bg-emerald-600 text-white'}`}><Power className="h-4 w-4" /> {customer.status === 'active' ? 'Block account' : customer.status === 'suspended' ? 'Unblock account' : 'Renew required'}</button>
         </div>
       </div>
       {error && <div className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</div>}
