@@ -48,8 +48,22 @@ This stage does not change update channels, install packages, reboot routers or 
 
 The inventory also reads RouterOS architecture and board identity plus RouterBOOT current/upgrade firmware values when the hardware exposes them. A RouterBOOT firmware difference is reported separately from a RouterOS package update; this page does not execute `/system/routerboard/upgrade`. These values are preflight evidence, not a definitive hardware support verdict. Unsupported RouterBOARD metadata remains unknown rather than being treated as a failure.
 
-## Plan-only maintenance windows
+## Maintenance planning and administrator approval
 
-Migration `012_router_maintenance_windows.sql` adds tenant-scoped maintenance windows and router task assignments. Operators can create future plans for firmware review, RouterOS upgrade, RouterBOOT firmware upgrade, reboot or configuration backup, and cancel a plan before execution. The API validates explicit timezone-bearing timestamps, a future start, a maximum 24-hour window, tenant ownership of every router, duplicate tasks and overlapping planned windows for the same router.
+Migration `012_router_maintenance_windows.sql` adds tenant-scoped maintenance windows and router task assignments. Migration `013_router_maintenance_approval.sql` adds administrator approval metadata and per-task execution-state placeholders. Operators can create future plans for firmware review, RouterOS upgrade, RouterBOOT firmware upgrade, reboot or configuration backup, and cancel a plan. The API validates explicit timezone-bearing timestamps, a future start, a maximum 24-hour window, tenant ownership of every router, duplicate tasks and overlapping planned windows for the same router.
 
-**Important:** these are planning records only. There is no scheduler worker or automatic command dispatch for these task types yet. The task names describe the intended work; creating a plan or cancelling it never contacts a router. Actual scheduled execution must be implemented separately with per-task approval, a fresh preflight, configuration snapshot validation, concurrency limits, maintenance-window enforcement, durable operation records and recovery verification.
+An administrator can explicitly approve a planned window. Approval is tenant-scoped, recorded with the approving administrator and timestamp, and rejected for expired windows or windows without tasks. Repeated approval is idempotent. New plans allow one task per router per window so the same router is not subjected to concurrent maintenance jobs.
+
+The approved-task scheduler is `npm run maintenance:scheduler`; run it every minute as a separate scheduled process. It enqueues only approved, currently active window tasks into the durable PostgreSQL queue. The existing `npm run automation:worker` process now handles those task jobs as well as expiry and recovery jobs.
+
+Execution safeguards:
+- Every task rechecks tenant ownership, approval, cancellation and window boundaries while locking the window/task rows before claiming the task.
+- Each maintenance task job has one attempt. A worker interruption or ambiguous result is sent to manual review; disruptive commands are never blindly replayed.
+- Firmware review is read-only. Configuration backup stores a fresh RouterOS export in the existing backup table.
+- RouterOS upgrade performs a fresh update check and requires an available update plus a successful fresh configuration backup.
+- Reboot also requires a successful fresh configuration backup.
+- RouterOS reboot/upgrade operations are recorded before dispatch and enqueue the existing read-only recovery verification job after dispatch.
+- Cancellation is blocked while a task is running or awaiting recovery verification.
+- RouterBOOT upgrade remains deliberately unsupported and is marked for manual review without sending a command.
+
+Before enabling the scheduler in production, apply migration 013, deploy the matching API and worker release, confirm the automation worker is running, and then schedule `npm run maintenance:scheduler` once per minute. No production migration, deployment or live router action has been performed by this development work.

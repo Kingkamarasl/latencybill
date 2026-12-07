@@ -417,6 +417,9 @@ export interface RouterMaintenanceTask {
   deviceName?: string | null;
   ipAddress?: string | null;
   taskType: RouterMaintenanceTaskType;
+  executionStatus?: 'not_scheduled' | 'queued' | 'running' | 'succeeded' | 'failed' | 'manual_review' | 'skipped';
+  executionError?: string | null;
+  operationId?: string | null;
 }
 
 export interface RouterMaintenanceWindow {
@@ -427,6 +430,9 @@ export interface RouterMaintenanceWindow {
   ends_at: string;
   timezone: string;
   status: 'planned' | 'cancelled';
+  approval_status: 'pending' | 'approved' | 'rejected';
+  approved_by?: string | null;
+  approved_at?: string | null;
   created_at: string;
   updated_at?: string;
   tasks: RouterMaintenanceTask[];

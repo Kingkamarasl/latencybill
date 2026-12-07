@@ -12,6 +12,7 @@ const {
 } = require('../lib/automation/job-queue');
 const { tenantScopedEnvironment } = require('../lib/automation/tenant-scope');
 const { verifyRouterRecovery, markRouterRecoveryTimeout } = require('../lib/automation/router-recovery');
+const { runMaintenanceTask, updateTask } = require('../lib/automation/router-maintenance-worker');
 
 const DATABASE_URL = process.env.DATABASE_URL;
 if (!DATABASE_URL) {
@@ -122,6 +123,9 @@ async function processJob(job) {
     } else if (job.job_key === 'router_recovery_check') {
       if (lostLease()) throw new Error('Worker lease was lost before router recovery check');
       result = await verifyRouterRecovery(pool, job);
+    } else if (job.job_key === 'router_maintenance_task') {
+      if (lostLease()) throw new Error('Worker lease was lost before maintenance task execution');
+      result = await runMaintenanceTask(pool, job, { leaseLost: () => lostLease });
     } else {
       throw new Error(`No registered handler for job type: ${job.job_key}`);
     }
@@ -131,6 +135,15 @@ async function processJob(job) {
     console.log(`Completed ${job.job_key} job ${job.id} attempt ${job.attempt_count}`);
     return result;
   } catch (err) {
+    if (job.job_key === 'router_maintenance_task') {
+      try {
+        await updateTask(pool, job, 'manual_review', {
+          error: 'Maintenance worker failed. The task will not be replayed automatically. ' + String(err.message || err).slice(0, 800)
+        });
+      } catch (taskErr) {
+        console.error('Could not mark maintenance task for manual review:', taskErr.message);
+      }
+    }
     const retryDelaySeconds = job.job_key === 'router_recovery_check'
       ? 12 + Math.floor(Math.random() * 4)
       : Math.min(1800, 30 * (2 ** Math.max(0, job.attempt_count - 1))) + Math.floor(Math.random() * 10);

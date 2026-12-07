@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, RefreshCw, Search, Wifi, WifiOff } from 'lucide-react';
 import {
   getRouterFirmwareInventory, listDevices, listRouterMaintenanceWindows,
-  createRouterMaintenanceWindow, cancelRouterMaintenanceWindow
+  createRouterMaintenanceWindow, cancelRouterMaintenanceWindow, approveRouterMaintenanceWindow
 } from '@/lib/api';
 import type {
   Device, RouterFirmwareInventory, RouterFirmwareInventoryItem,
@@ -115,6 +115,22 @@ export default function RouterMaintenance() {
       setWindowError(err.response?.data?.error || 'Could not create maintenance plan.');
     } finally {
       setSavingWindow(false);
+    }
+  }
+
+  async function approveWindow(id: string) {
+    if (!confirm('Approve this maintenance window? Approved tasks may execute automatically when the window starts.')) return;
+    setWindowBusyId(id);
+    setWindowError('');
+    setWindowSuccess('');
+    try {
+      await approveRouterMaintenanceWindow(id);
+      await loadMaintenanceWindows();
+      setWindowSuccess('Administrator approval recorded. Tasks are eligible for scheduled execution when the maintenance scheduler and automation worker are running.');
+    } catch (err: any) {
+      setWindowError(err.response?.data?.error || 'Could not approve maintenance plan.');
+    } finally {
+      setWindowBusyId(null);
     }
   }
 
@@ -267,12 +283,17 @@ export default function RouterMaintenance() {
                         {new Date(window.starts_at).toLocaleString()} – {new Date(window.ends_at).toLocaleString()} · {window.timezone}
                       </div>
                       <div className="mt-1 text-xs text-gray-600">
-                        {window.tasks.map((task) => `${task.deviceName || task.deviceId}: ${task.taskType.replaceAll('_', ' ')}`).join(' · ')}
+                        {window.tasks.map((task) => `${task.deviceName || task.deviceId}: ${task.taskType.replaceAll('_', ' ')}${task.executionStatus && task.executionStatus !== 'not_scheduled' ? ' [' + task.executionStatus.replaceAll('_', ' ') + ']' : ''}`).join(' · ')}
                       </div>
                       {window.notes && <div className="mt-1 text-xs text-gray-500">{window.notes}</div>}
                     </div>
                     <div className="flex items-center gap-2">
                       <span className={`rounded-full px-2 py-1 text-xs ${window.status === 'planned' ? 'bg-blue-50 text-blue-700' : 'bg-gray-100 text-gray-600'}`}>{window.status}</span>
+                      <span className={`rounded-full px-2 py-1 text-xs ${window.approval_status === 'approved' ? 'bg-green-50 text-green-700' : 'bg-amber-50 text-amber-700'}`}>{window.approval_status || 'pending approval'}</span>
+                      {window.status === 'planned' && window.approval_status !== 'approved' && (
+                        <button type="button" onClick={() => approveWindow(window.id)} disabled={windowBusyId === window.id}
+                          className="text-xs text-blue-700 hover:underline disabled:opacity-50">Approve</button>
+                      )}
                       {window.status === 'planned' && (
                         <button type="button" onClick={() => cancelWindow(window.id)} disabled={windowBusyId === window.id}
                           className="text-xs text-red-600 hover:underline disabled:opacity-50">Cancel</button>
