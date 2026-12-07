@@ -427,6 +427,9 @@ export interface RouterMaintenanceWindow {
   ends_at: string;
   timezone: string;
   status: 'planned' | 'cancelled';
+  approval_status: 'pending' | 'approved' | 'rejected';
+  approved_by?: string | null;
+  approved_at?: string | null;
   created_at: string;
   updated_at?: string;
   tasks: RouterMaintenanceTask[];
