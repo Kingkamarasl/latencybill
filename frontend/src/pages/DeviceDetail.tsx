@@ -9,7 +9,7 @@ import {
 } from '@/lib/api';
 import {
   type DeviceDetail, type DeviceDiscovery, type RouterRecord, type DiscoverySource,
-  type ConfigBackupMeta, type ConfigDiff, type RevertJob, type TerminalSession,
+  type ConfigBackupMeta, type ConfigDiff, type RevertJob, type TerminalSession, type RouterOperation,
 } from '@/lib/types';
 import TerminalModal from '@/components/TerminalModal';
 import { ArrowLeft, RefreshCw, Terminal as TerminalIcon } from 'lucide-react';
