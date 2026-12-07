@@ -2832,8 +2832,9 @@ app.post('/api/devices/:id/actions', authenticateToken, requireRole('admin', 'op
       const status = dispatched ? 'dispatched' : 'succeeded';
       const summary = { sent: result.sent === true, ok: result.ok === true, note: result.note || null };
       let operationTrackingWarning = null;
-      const client = await pool.connect();
+      let client = null;
       try {
+        client = await pool.connect();
         await client.query('BEGIN');
         await client.query(`
           UPDATE router_operations
@@ -2879,7 +2880,7 @@ app.post('/api/devices/:id/actions', authenticateToken, requireRole('admin', 'op
           console.error('Router operation fallback audit failed:', fallbackErr);
         }
       } finally {
-        client.release();
+        if (client) client.release();
       }
       return res.json({ ...result, operationId, ...(operationTrackingWarning ? { operationTrackingWarning } : {}) });
     }
