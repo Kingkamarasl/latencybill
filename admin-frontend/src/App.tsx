@@ -1,6 +1,7 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
 import Layout from './components/Layout';
 import Audit from './pages/Audit';
+import Automation from './pages/Automation';
 import Dashboard from './pages/Dashboard';
 import Devices from './pages/Devices';
 import Alerts from './pages/Alerts';
@@ -24,6 +25,7 @@ export default function App() {
         <Route path="staff" element={<Staff />} />
         <Route path="roles" element={<Roles />} />
         <Route path="audit" element={<Audit />} />
+        <Route path="automation" element={<Automation />} />
         <Route path="devices" element={<Devices />} />
         <Route path="alerts" element={<Alerts />} />
         <Route path="bandwidth" element={<Bandwidth />} />
