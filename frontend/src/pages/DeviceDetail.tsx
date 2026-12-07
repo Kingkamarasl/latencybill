@@ -344,7 +344,7 @@ export default function DeviceDetailPage() {
                     <div>Installed version: <strong>{String(actionResult.data.installedVersion || device.version || 'Not reported')}</strong></div>
                     <div>Latest version: <strong>{String(actionResult.data.latestVersion || 'Not reported')}</strong></div>
                     <div>Status: <strong>{String(actionResult.data.status || 'Unknown')}</strong></div>
-                    {actionResult.data.message && <div className="sm:col-span-2">{String(actionResult.data.message)}</div>}
+                    {Boolean(actionResult.data.message) && <div className="sm:col-span-2">{String(actionResult.data.message)}</div>}
                   </div>
                 ) : (
                   <>
