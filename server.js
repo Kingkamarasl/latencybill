@@ -2825,9 +2825,13 @@ app.post('/api/devices/maintenance/windows', authenticateToken, requireRole('adm
     normalizedTasks.push({ deviceId: task.deviceId, taskType: task.taskType });
   }
   const deviceIds = [...new Set(normalizedTasks.map((task) => task.deviceId))];
-  const client = await pool.connect();
+  let client = null;
   try {
+    client = await pool.connect();
     await client.query('BEGIN');
+    // Serialize plan creation while checking overlaps to prevent concurrent
+    // requests from scheduling the same router into overlapping windows.
+    await client.query('LOCK TABLE router_maintenance_tasks IN SHARE ROW EXCLUSIVE MODE');
     const owned = await client.query(
       'SELECT id FROM mikrotik_devices WHERE tenant_id = $1 AND id = ANY($2::uuid[])',
       [req.tenant.id, deviceIds]
@@ -2869,7 +2873,7 @@ app.post('/api/devices/maintenance/windows', authenticateToken, requireRole('adm
     console.error('Create maintenance window failed:', err);
     res.status(500).json({ error: 'Failed to create maintenance window' });
   } finally {
-    client.release();
+    if (client) client.release();
   }
 });
 
