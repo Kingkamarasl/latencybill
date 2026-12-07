@@ -38,6 +38,6 @@ Tenant administrators do not manage provider credentials. The supported provider
 
 - The queue and webhook delivery model is retry-safe, not mathematically exactly-once across external provider side effects.
 - If a customer pays manually after a hosted checkout has already been created, the later provider callback is rejected when it would overpay the invoice. The provider charge then requires operator reconciliation; do not silently mark it as a normal invoice payment.
-- This stage does not implement automated refunds, provider settlement reconciliation, or automatic retry scheduling for webhook events. Those require provider-specific evidence and audited operator controls.
+- This Stage 4 snapshot did not implement automated refunds, provider settlement reconciliation, or scheduled webhook retries. Stage 5 adds bounded Stripe webhook delivery recovery; see [WEBHOOK_RECOVERY.md](./WEBHOOK_RECOVERY.md). Provider-balance reconciliation and audited operator controls remain separate follow-up work.
 - Do not enable live payments until the Stripe SDK is present in the deployment artifact, a test webhook has passed, and the existing database migration has been rehearsed.
 - No production migration, deployment, payment capture, or refund is performed by this pull request.

@@ -24,7 +24,7 @@ function makePool() {
         }
         return { rows: [] };
       }
-      if (sql.startsWith('UPDATE webhook_events SET processed = true')) {
+      if (sql.includes('UPDATE webhook_events') && sql.includes('processed = true')) {
         const row = rows.get(params[1]);
         if (row && row.provider === params[0] && !row.processed) {
           row.processed = true;
@@ -33,7 +33,7 @@ function makePool() {
         }
         return { rows: [] };
       }
-      if (sql.startsWith('UPDATE webhook_events SET response_status = 500')) {
+      if (sql.includes('UPDATE webhook_events') && sql.includes('response_status = 500')) {
         const row = rows.get(params[1]);
         if (row && row.provider === params[0] && !row.processed) {
           row.last_error = 'Payment webhook processing failed';
