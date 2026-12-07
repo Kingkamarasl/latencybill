@@ -1210,6 +1210,91 @@ app.get('/api/devices/:id/unadopt-script', authenticateToken, requireRole('admin
 // ===========================================================================
 // SESSIONS
 // ===========================================================================
+app.get('/api/network/connected-users', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const search = String(req.query.search || '').trim().slice(0, 80);
+    const result = await pool.query(`
+      SELECT s.id, s.session_id, s.customer_id, c.username, c.status AS customer_status,
+             s.calling_station_id AS mac_address, s.framed_ip_address::text AS ip_address,
+             d.id AS device_id, d.name AS device_name, s.start_time, s.updated_at AS last_seen,
+             s.input_octets, s.output_octets, s.terminate_cause
+      FROM sessions s
+      JOIN customers c ON c.id = s.customer_id AND c.tenant_id = s.tenant_id
+      JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+      WHERE s.tenant_id = $1 AND s.is_active = true
+        AND ($2 = '' OR c.username ILIKE '%' || $2 || '%'
+             OR COALESCE(s.calling_station_id, '') ILIKE '%' || $2 || '%'
+             OR COALESCE(s.framed_ip_address::text, '') ILIKE '%' || $2 || '%'
+             OR d.name ILIKE '%' || $2 || '%')
+      ORDER BY s.updated_at DESC
+      LIMIT 500
+    `, [req.tenant.id, search]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('Connected user lookup failed:', err);
+    res.status(500).json({ error: 'Failed to fetch connected users' });
+  }
+});
+
+app.post('/api/sessions/:id/disconnect', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid session ID' });
+  try {
+    const result = await pool.query(`
+      SELECT s.id, s.session_id, s.customer_id, s.calling_station_id,
+             d.ip_address::text AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
+             c.username
+      FROM sessions s
+      JOIN customers c ON c.id = s.customer_id AND c.tenant_id = s.tenant_id
+      JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+      WHERE s.id = $1 AND s.tenant_id = $2 AND s.is_active = true
+    `, [req.params.id, req.tenant.id]);
+    if (!result.rows.length) return res.status(404).json({ error: 'Active session not found' });
+    const session = result.rows[0];
+
+    let success = false;
+    let errorMessage = null;
+    try {
+      success = await sendDisconnectRequest({
+        nas_ip: session.nas_ip,
+        session_id: session.session_id,
+        calling_station_id: session.calling_station_id,
+        username: session.username,
+        radius_secret: decryptSecret(session.radius_secret)
+      });
+      if (!success) errorMessage = 'NAS did not acknowledge the Disconnect-Request';
+    } catch (err) {
+      errorMessage = String(err.message || err).slice(0, 500);
+    }
+
+    await pool.query(`
+      INSERT INTO coa_requests (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
+      VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
+    `, [session.customer_id, session.device_id, session.session_id, success, errorMessage, req.tenant.id]);
+
+    if (success) {
+      await pool.query(`
+        UPDATE sessions
+        SET is_active = false, stop_time = COALESCE(stop_time, NOW()),
+            terminate_cause = 'Admin-Reset', updated_at = NOW()
+        WHERE id = $1 AND tenant_id = $2 AND is_active = true
+      `, [session.id, req.tenant.id]);
+      await pool.query(`
+        INSERT INTO audit_log (actor_type, actor_id, actor_username, action, entity_type, entity_id, tenant_id, new_values)
+        VALUES ('admin', $1, $2, 'session_disconnected', 'session', $3, $4, $5::jsonb)
+      `, [req.user.id, req.user.username || null, session.id, req.tenant.id,
+        JSON.stringify({ customerId: session.customer_id, sessionId: session.session_id })]);
+    }
+    res.json({
+      success,
+      sessionId: session.id,
+      message: success ? 'Disconnect acknowledged by router' : 'Disconnect was not acknowledged; session remains active'
+    });
+  } catch (err) {
+    console.error('Session disconnect failed:', err);
+    res.status(500).json({ error: 'Failed to disconnect session' });
+  }
+});
+
 app.get('/api/sessions', authenticateToken, requireStaff, async (req, res) => {
   try {
     const { active } = req.query;
