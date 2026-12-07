@@ -1,6 +1,6 @@
 import axios, { AxiosError } from 'axios';
 import {
-  type User, type Customer, type Plan, type Device, type Session,
+  type User, type Customer, type Plan, type Device, type Session, type ConnectedUser, type CustomerActivityResponse,
   type Invoice, type Payment, type Voucher, type Reseller, type Stats,
   type SupportTicket, type NetworkAlert, type BandwidthSnapshot,
   type DeviceHealth, type WireguardOnboarding,
@@ -76,6 +76,16 @@ export const disconnectCustomer = (id: string) =>
   api.post(`/api/customers/${id}/disconnect`);
 export const coaCustomer = (id: string, rateLimit: string) =>
   api.post(`/api/customers/${id}/coa`, { rate_limit: rateLimit });
+export const setCustomerAccess = (id: string, blocked: boolean, reason?: string) =>
+  api.post<{ customer: Customer; blocked: boolean; sessionsAttempted: number; sessionsDisconnected: number; sessionsFailed: number }>(
+    `/api/customers/${id}/access`, { blocked, reason }
+  );
+export const getCustomerActivity = (id: string, limit = 50) =>
+  api.get<CustomerActivityResponse>(`/api/customers/${id}/activity`, { params: { limit } });
+export const listConnectedUsers = (search?: string) =>
+  api.get<ConnectedUser[]>('/api/network/connected-users', { params: { search } });
+export const disconnectSession = (id: string) =>
+  api.post<{ success: boolean; sessionId: string; message: string }>(`/api/sessions/${id}/disconnect`);
 export const expiringSoon = (days?: string) =>
   api.get<Customer[]>('/api/expiring-soon', { params: { days } });
 

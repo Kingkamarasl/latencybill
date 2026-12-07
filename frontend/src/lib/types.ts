@@ -236,6 +236,52 @@ export type ConfigSectionName =
   | 'interfaces' | 'addresses' | 'firewall' | 'queues'
   | 'dhcp' | 'wireguard' | 'wireguardPeers' | 'capsmanConfigs';
 
+export interface ConnectedUser {
+  id: string;
+  session_id: string;
+  customer_id: string;
+  username: string;
+  customer_status: string;
+  mac_address?: string | null;
+  ip_address?: string | null;
+  device_id: string;
+  device_name: string;
+  start_time: string;
+  last_seen: string;
+  input_octets: number;
+  output_octets: number;
+  terminate_cause?: string | null;
+}
+
+export interface CustomerActivitySession {
+  id: string;
+  session_id: string;
+  calling_station_id?: string | null;
+  ip_address?: string | null;
+  nas_ip_address?: string | null;
+  input_octets: number;
+  output_octets: number;
+  start_time: string;
+  stop_time?: string | null;
+  is_active: boolean;
+  terminate_cause?: string | null;
+  updated_at: string;
+  device_name?: string | null;
+  last_accounting_at?: string | null;
+  accounting_updates: number;
+}
+
+export interface CustomerActivityResponse {
+  customer: Pick<Customer, 'id' | 'username' | 'status'>;
+  sessions: CustomerActivitySession[];
+  totals: {
+    total_sessions: number;
+    active_sessions: number;
+    total_upload_bytes: number;
+    total_download_bytes: number;
+  };
+}
+
 export interface Session {
   id: string;
   session_id: string;

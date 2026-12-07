@@ -30,6 +30,7 @@ const dgram = require('dgram');
 const path = require('path');
 const radius = require('radius');
 const { sendDisconnectRequest, sendCoARequest, initCoaSocket, closeCoaSocket } = require('./lib/radius-client');
+const { validateCustomerAccessInput, validateActivityLimit, isUuid } = require('./lib/subscriber-access');
 const { generateSetupScript } = require('./lib/setup-script-generator');
 const wireguardService = require('./lib/wireguard-service');
 const { encryptSecret, decryptSecret } = require('./lib/crypto-service');
@@ -484,6 +485,49 @@ app.get('/api/customers/:id', authenticateToken, requireStaff, async (req, res) 
   }
 });
 
+app.get('/api/customers/:id/activity', authenticateToken, requireStaff, async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid customer ID' });
+  const limit = validateActivityLimit(req.query.limit, 50);
+  if (limit === null) return res.status(400).json({ error: 'limit must be between 1 and 100' });
+  try {
+    const customer = await pool.query(
+      'SELECT id, username, status FROM customers WHERE id = $1 AND tenant_id = $2',
+      [req.params.id, req.tenant.id]
+    );
+    if (!customer.rows.length) return res.status(404).json({ error: 'Customer not found' });
+
+    const [sessions, totals] = await Promise.all([
+      pool.query(`
+        SELECT s.id, s.session_id, s.calling_station_id, s.framed_ip_address::text AS ip_address,
+               s.nas_ip_address::text AS nas_ip_address, s.input_octets, s.output_octets,
+               s.start_time, s.stop_time, s.is_active, s.terminate_cause,
+               s.updated_at, d.name AS device_name,
+               MAX(ar.received_at) AS last_accounting_at,
+               COUNT(ar.id)::int AS accounting_updates
+        FROM sessions s
+        LEFT JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+        LEFT JOIN accounting_records ar ON ar.session_id = s.session_id AND ar.tenant_id = s.tenant_id
+        WHERE s.customer_id = $1 AND s.tenant_id = $2
+        GROUP BY s.id, d.name
+        ORDER BY s.start_time DESC
+        LIMIT $3
+      `, [req.params.id, req.tenant.id, limit]),
+      pool.query(`
+        SELECT COUNT(*)::int AS total_sessions,
+               COUNT(*) FILTER (WHERE is_active = true)::int AS active_sessions,
+               COALESCE(SUM(input_octets), 0)::bigint AS total_upload_bytes,
+               COALESCE(SUM(output_octets), 0)::bigint AS total_download_bytes
+        FROM sessions
+        WHERE customer_id = $1 AND tenant_id = $2
+      `, [req.params.id, req.tenant.id])
+    ]);
+    res.json({ customer: customer.rows[0], sessions: sessions.rows, totals: totals.rows[0] });
+  } catch (err) {
+    console.error('Customer activity lookup failed:', err);
+    res.status(500).json({ error: 'Failed to fetch customer activity' });
+  }
+});
+
 app.post('/api/customers', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
   try {
     const { username, password, email, phone, plan_id, mac_address } = req.body;
@@ -512,11 +556,13 @@ app.post('/api/customers', authenticateToken, requireRole('admin', 'operator'), 
 app.patch('/api/customers/:id', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
   try {
     const { status, plan_id, credit_balance, mac_address, expiry_date, grace_period_days, simultaneous_sessions, static_ip } = req.body;
+    if (status !== undefined) {
+      return res.status(400).json({ error: 'Use POST /api/customers/:id/access for audited block/unblock operations' });
+    }
     const updates = [];
     const values = [];
     let idx = 1;
 
-    if (status !== undefined) { updates.push(`status = $${idx++}`); values.push(status); }
     if (plan_id !== undefined) { updates.push(`plan_id = $${idx++}`); values.push(plan_id); }
     if (credit_balance !== undefined) { updates.push(`credit_balance = $${idx++}`); values.push(credit_balance); }
     if (mac_address !== undefined) { updates.push(`mac_address = $${idx++}`); values.push(mac_address); }
@@ -541,6 +587,125 @@ app.patch('/api/customers/:id', authenticateToken, requireRole('admin', 'operato
     console.error(err);
     res.status(500).json({ error: 'Failed to update customer' });
   }
+});
+
+app.post('/api/customers/:id/access', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid customer ID' });
+  const validation = validateCustomerAccessInput(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+
+  const { blocked, reason } = validation.value;
+  const client = await pool.connect();
+  let customer;
+  let activeSessions = [];
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query(
+      'SELECT id, username, status FROM customers WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+      [req.params.id, req.tenant.id]
+    );
+    if (!locked.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Customer not found' });
+    }
+
+    const oldStatus = locked.rows[0].status;
+    if (!['active', 'suspended'].includes(oldStatus)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Expired or inactive accounts must be renewed/reactivated through the billing workflow' });
+    }
+    const nextStatus = blocked ? 'suspended' : 'active';
+    const updated = await client.query(`
+      UPDATE customers SET status = $1, updated_at = NOW()
+      WHERE id = $2 AND tenant_id = $3
+      RETURNING id, username, status, mac_address, simultaneous_sessions, updated_at
+    `, [nextStatus, req.params.id, req.tenant.id]);
+    customer = updated.rows[0];
+
+    if (blocked) {
+      const result = await client.query(`
+        SELECT s.id, s.session_id, s.calling_station_id, s.framed_ip_address::text AS framed_ip_address,
+               d.ip_address::text AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
+               c.username
+        FROM sessions s
+        JOIN customers c ON c.id = s.customer_id AND c.tenant_id = s.tenant_id
+        JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+        WHERE s.customer_id = $1 AND s.tenant_id = $2 AND s.is_active = true
+        ORDER BY s.start_time ASC
+      `, [req.params.id, req.tenant.id]);
+      activeSessions = result.rows;
+    }
+
+    await client.query(`
+      INSERT INTO audit_log
+        (actor_type, actor_id, actor_username, action, entity_type, entity_id, tenant_id, old_values, new_values)
+      VALUES ('admin', $1, $2, $3, 'customer', $4, $5, $6::jsonb, $7::jsonb)
+    `, [
+      req.user.id, req.user.username || null, blocked ? 'customer_blocked' : 'customer_unblocked',
+      req.params.id, req.tenant.id,
+      JSON.stringify({ status: oldStatus }),
+      JSON.stringify({ status: nextStatus, reason: reason || null, disconnectAttemptsPending: activeSessions.length })
+    ]);
+    await client.query('COMMIT');
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Customer access update failed:', err);
+    return res.status(500).json({ error: 'Failed to update customer access' });
+  } finally {
+    client.release();
+  }
+
+  let disconnected = 0;
+  let failed = 0;
+  for (const session of activeSessions) {
+    let success = false;
+    let errorMessage = null;
+    try {
+      success = await sendDisconnectRequest({
+        nas_ip: session.nas_ip,
+        session_id: session.session_id,
+        calling_station_id: session.calling_station_id,
+        username: session.username,
+        radius_secret: decryptSecret(session.radius_secret)
+      });
+      if (!success) errorMessage = 'NAS did not acknowledge the Disconnect-Request';
+    } catch (err) {
+      errorMessage = String(err.message || err).slice(0, 500);
+    }
+
+    try {
+      await pool.query(`
+        INSERT INTO coa_requests
+          (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
+        VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
+      `, [req.params.id, session.device_id, session.session_id, success, errorMessage, req.tenant.id]);
+      if (success) {
+        await pool.query(`
+          UPDATE sessions
+          SET is_active = false, stop_time = COALESCE(stop_time, NOW()),
+              terminate_cause = 'Admin-Reset', updated_at = NOW()
+          WHERE id = $1 AND customer_id = $2 AND tenant_id = $3 AND is_active = true
+        `, [session.id, req.params.id, req.tenant.id]);
+      }
+    } catch (err) {
+      console.error('Could not persist customer disconnect result:', err);
+      success = false;
+      errorMessage = 'Disconnect result could not be recorded; check the live session before retrying';
+    }
+    if (success) disconnected++;
+    else failed++;
+  }
+
+  res.json({
+    customer,
+    blocked,
+    sessionsAttempted: activeSessions.length,
+    sessionsDisconnected: disconnected,
+    sessionsFailed: failed,
+    message: blocked
+      ? (failed ? 'Customer blocked; some live sessions still need manual verification' : 'Customer blocked')
+      : 'Customer access restored; they must reconnect'
+  });
 });
 
 // ===========================================================================
@@ -1051,6 +1216,91 @@ app.get('/api/devices/:id/unadopt-script', authenticateToken, requireRole('admin
 // ===========================================================================
 // SESSIONS
 // ===========================================================================
+app.get('/api/network/connected-users', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const search = String(req.query.search || '').trim().slice(0, 80);
+    const result = await pool.query(`
+      SELECT s.id, s.session_id, s.customer_id, c.username, c.status AS customer_status,
+             s.calling_station_id AS mac_address, s.framed_ip_address::text AS ip_address,
+             d.id AS device_id, d.name AS device_name, s.start_time, s.updated_at AS last_seen,
+             s.input_octets, s.output_octets, s.terminate_cause
+      FROM sessions s
+      JOIN customers c ON c.id = s.customer_id AND c.tenant_id = s.tenant_id
+      JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+      WHERE s.tenant_id = $1 AND s.is_active = true
+        AND ($2 = '' OR c.username ILIKE '%' || $2 || '%'
+             OR COALESCE(s.calling_station_id, '') ILIKE '%' || $2 || '%'
+             OR COALESCE(s.framed_ip_address::text, '') ILIKE '%' || $2 || '%'
+             OR d.name ILIKE '%' || $2 || '%')
+      ORDER BY s.updated_at DESC
+      LIMIT 500
+    `, [req.tenant.id, search]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('Connected user lookup failed:', err);
+    res.status(500).json({ error: 'Failed to fetch connected users' });
+  }
+});
+
+app.post('/api/sessions/:id/disconnect', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid session ID' });
+  try {
+    const result = await pool.query(`
+      SELECT s.id, s.session_id, s.customer_id, s.calling_station_id,
+             d.ip_address::text AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
+             c.username
+      FROM sessions s
+      JOIN customers c ON c.id = s.customer_id AND c.tenant_id = s.tenant_id
+      JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+      WHERE s.id = $1 AND s.tenant_id = $2 AND s.is_active = true
+    `, [req.params.id, req.tenant.id]);
+    if (!result.rows.length) return res.status(404).json({ error: 'Active session not found' });
+    const session = result.rows[0];
+
+    let success = false;
+    let errorMessage = null;
+    try {
+      success = await sendDisconnectRequest({
+        nas_ip: session.nas_ip,
+        session_id: session.session_id,
+        calling_station_id: session.calling_station_id,
+        username: session.username,
+        radius_secret: decryptSecret(session.radius_secret)
+      });
+      if (!success) errorMessage = 'NAS did not acknowledge the Disconnect-Request';
+    } catch (err) {
+      errorMessage = String(err.message || err).slice(0, 500);
+    }
+
+    await pool.query(`
+      INSERT INTO coa_requests (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
+      VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
+    `, [session.customer_id, session.device_id, session.session_id, success, errorMessage, req.tenant.id]);
+
+    if (success) {
+      await pool.query(`
+        UPDATE sessions
+        SET is_active = false, stop_time = COALESCE(stop_time, NOW()),
+            terminate_cause = 'Admin-Reset', updated_at = NOW()
+        WHERE id = $1 AND tenant_id = $2 AND is_active = true
+      `, [session.id, req.tenant.id]);
+      await pool.query(`
+        INSERT INTO audit_log (actor_type, actor_id, actor_username, action, entity_type, entity_id, tenant_id, new_values)
+        VALUES ('admin', $1, $2, 'session_disconnected', 'session', $3, $4, $5::jsonb)
+      `, [req.user.id, req.user.username || null, session.id, req.tenant.id,
+        JSON.stringify({ customerId: session.customer_id, sessionId: session.session_id })]);
+    }
+    res.json({
+      success,
+      sessionId: session.id,
+      message: success ? 'Disconnect acknowledged by router' : 'Disconnect was not acknowledged; session remains active'
+    });
+  } catch (err) {
+    console.error('Session disconnect failed:', err);
+    res.status(500).json({ error: 'Failed to disconnect session' });
+  }
+});
+
 app.get('/api/sessions', authenticateToken, requireStaff, async (req, res) => {
   try {
     const { active } = req.query;
@@ -2444,38 +2694,65 @@ app.get('/api/bandwidth/snapshots', authenticateToken, requireStaff, async (req,
 // COA / DISCONNECT CUSTOMER
 // ===========================================================================
 app.post('/api/customers/:id/disconnect', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid customer ID' });
   try {
-    const customerId = req.params.id;
-
-    // Find active session (tenant-scoped via the customer row)
     const sessionResult = await pool.query(`
-      SELECT s.session_id, s.calling_station_id, s.framed_ip_address,
-             d.ip_address AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
-             c.username AS username
+      SELECT s.id, s.session_id, s.calling_station_id,
+             d.ip_address::text AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
+             c.username
       FROM sessions s
-      JOIN mikrotik_devices d ON s.device_id = d.id
-      JOIN customers c ON s.customer_id = c.id
-      WHERE s.customer_id = $1 AND c.tenant_id = $2 AND s.is_active = true
-    `, [customerId, req.tenant.id]);
+      JOIN mikrotik_devices d ON s.device_id = d.id AND d.tenant_id = s.tenant_id
+      JOIN customers c ON s.customer_id = c.id AND c.tenant_id = s.tenant_id
+      WHERE s.customer_id = $1 AND s.tenant_id = $2 AND s.is_active = true
+      ORDER BY s.start_time ASC
+    `, [req.params.id, req.tenant.id]);
 
-    if (sessionResult.rows.length === 0) {
+    if (!sessionResult.rows.length) {
       return res.status(404).json({ error: 'No active session found' });
     }
 
-    const session = sessionResult.rows[0];
-    session.radius_secret = decryptSecret(session.radius_secret);
-    const success = await sendDisconnectRequest(session);
+    let disconnected = 0;
+    let failed = 0;
+    for (const session of sessionResult.rows) {
+      let success = false;
+      try {
+        success = await sendDisconnectRequest({
+          nas_ip: session.nas_ip,
+          session_id: session.session_id,
+          calling_station_id: session.calling_station_id,
+          username: session.username,
+          radius_secret: decryptSecret(session.radius_secret)
+        });
+      } catch (err) {
+        console.error('Disconnect request failed:', err.message);
+      }
 
-    // Record CoA request
-    await pool.query(`
-      INSERT INTO coa_requests (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
-      VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
-    `, [customerId, session.device_id, session.session_id, success, success ? null : 'Failed to send', req.tenant.id]);
+      await pool.query(`
+        INSERT INTO coa_requests (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
+        VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
+      `, [req.params.id, session.device_id, session.session_id, success,
+        success ? null : 'NAS did not acknowledge the Disconnect-Request', req.tenant.id]);
 
-    // Mark session inactive
-    await pool.query('UPDATE sessions SET is_active = false, stop_time = NOW() WHERE session_id = $1', [session.session_id]);
+      if (success) {
+        await pool.query(`
+          UPDATE sessions
+          SET is_active = false, stop_time = COALESCE(stop_time, NOW()),
+              terminate_cause = 'Admin-Reset', updated_at = NOW()
+          WHERE id = $1 AND customer_id = $2 AND tenant_id = $3 AND is_active = true
+        `, [session.id, req.params.id, req.tenant.id]);
+        disconnected++;
+      } else {
+        failed++;
+      }
+    }
 
-    res.json({ success, message: success ? 'Disconnect sent' : 'Disconnect failed' });
+    res.json({
+      success: failed === 0,
+      sessionsAttempted: sessionResult.rows.length,
+      sessionsDisconnected: disconnected,
+      sessionsFailed: failed,
+      message: failed ? 'Some sessions did not acknowledge disconnect; they remain marked active' : 'All active sessions disconnected'
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Disconnect failed' });

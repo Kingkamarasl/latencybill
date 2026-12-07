@@ -20,6 +20,8 @@ const RouterMaintenance = lazy(() => import('@/pages/RouterMaintenance'));
 const DeviceDetail = lazy(() => import('@/pages/DeviceDetail'));
 const Adoption = lazy(() => import('@/pages/Adoption'));
 const Sessions = lazy(() => import('@/pages/Sessions'));
+const ConnectedUsers = lazy(() => import('@/pages/ConnectedUsers'));
+const CustomerActivity = lazy(() => import('@/pages/CustomerActivity'));
 const Invoices = lazy(() => import('@/pages/Invoices'));
 const Payments = lazy(() => import('@/pages/Payments'));
 const Vouchers = lazy(() => import('@/pages/Vouchers'));
@@ -50,12 +52,14 @@ export default function App() {
             <Route path="dashboard" element={<Dashboard />} />
             <Route path="onboarding" element={<Onboarding />} />
             <Route path="customers" element={<Customers />} />
+            <Route path="customers/:id/activity" element={<CustomerActivity />} />
             <Route path="plans" element={<Plans />} />
             <Route path="devices" element={<Devices />} />
             <Route path="network/maintenance" element={<RouterMaintenance />} />
             <Route path="devices/:id" element={<DeviceDetail />} />
             <Route path="adoption" element={<Adoption />} />
             <Route path="sessions" element={<Sessions />} />
+            <Route path="connected-users" element={<ConnectedUsers />} />
             <Route path="invoices" element={<Invoices />} />
             <Route path="payments" element={<Payments />} />
             <Route path="vouchers" element={<Vouchers />} />
