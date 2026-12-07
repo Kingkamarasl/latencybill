@@ -545,6 +545,262 @@ app.patch('/api/customers/:id', authenticateToken, requireRole('admin', 'operato
 });
 
 // ===========================================================================
+// NETWORK POLICIES — per-subscriber DNS/domain restrictions
+// ===========================================================================
+app.get('/api/network-policies', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT p.*, COUNT(c.id)::int AS assigned_customer_count
+      FROM network_access_policies p
+      LEFT JOIN customers c ON c.network_policy_id = p.id AND c.tenant_id = p.tenant_id
+      WHERE p.tenant_id = $1
+      GROUP BY p.id
+      ORDER BY p.updated_at DESC
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('Network policy list failed:', err);
+    res.status(500).json({ error: 'Failed to fetch network policies' });
+  }
+});
+
+app.post('/api/network-policies', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  const validation = validateNetworkPolicyInput(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  const id = uuidv4();
+  const addressListName = policyAddressListName(id);
+  try {
+    const { name, description, blockedDomains } = validation.value;
+    const result = await pool.query(`
+      INSERT INTO network_access_policies
+        (id, tenant_id, name, description, blocked_domains, address_list_name, created_by)
+      VALUES ($1, $2, $3, $4, $5::text[], $6, $7)
+      RETURNING *
+    `, [id, req.tenant.id, name, description, blockedDomains, addressListName, req.user.id]);
+    await pool.query(`
+      INSERT INTO audit_log
+        (actor_type, actor_id, actor_username, action, entity_type, entity_id, tenant_id, new_values)
+      VALUES ('admin', $1, $2, 'network_policy_created', 'network_policy', $3, $4, $5::jsonb)
+    `, [req.user.id, req.user.username || null, id, req.tenant.id,
+      JSON.stringify({ name, blockedDomains, addressListName })]);
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    if (err.code === '23505') return res.status(409).json({ error: 'A policy with this name already exists' });
+    console.error('Network policy creation failed:', err);
+    res.status(500).json({ error: 'Failed to create network policy' });
+  }
+});
+
+app.put('/api/network-policies/:id', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid policy ID' });
+  }
+  const validation = validateNetworkPolicyInput(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  try {
+    const { name, description, blockedDomains } = validation.value;
+    const result = await pool.query(`
+      UPDATE network_access_policies
+      SET name = $1, description = $2, blocked_domains = $3::text[],
+          revision = revision + 1, updated_at = NOW()
+      WHERE id = $4 AND tenant_id = $5
+      RETURNING *
+    `, [name, description, blockedDomains, req.params.id, req.tenant.id]);
+    if (!result.rows.length) return res.status(404).json({ error: 'Network policy not found' });
+    await pool.query(`
+      INSERT INTO audit_log
+        (actor_type, actor_id, actor_username, action, entity_type, entity_id, tenant_id, new_values)
+      VALUES ('admin', $1, $2, 'network_policy_updated', 'network_policy', $3, $4, $5::jsonb)
+    `, [req.user.id, req.user.username || null, req.params.id, req.tenant.id,
+      JSON.stringify({ name, blockedDomains, revision: result.rows[0].revision })]);
+    res.json(result.rows[0]);
+  } catch (err) {
+    if (err.code === '23505') return res.status(409).json({ error: 'A policy with this name already exists' });
+    console.error('Network policy update failed:', err);
+    res.status(500).json({ error: 'Failed to update network policy' });
+  }
+});
+
+app.delete('/api/network-policies/:id', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid policy ID' });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const policy = await client.query(
+      'SELECT id, name FROM network_access_policies WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+      [req.params.id, req.tenant.id]
+    );
+    if (!policy.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Network policy not found' });
+    }
+    const assigned = await client.query(
+      'SELECT COUNT(*)::int AS n FROM customers WHERE tenant_id = $1 AND network_policy_id = $2',
+      [req.tenant.id, req.params.id]
+    );
+    if (Number(assigned.rows[0].n) > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Unassign this policy from all customers before deleting it' });
+    }
+    await client.query(
+      'DELETE FROM network_access_policies WHERE id = $1 AND tenant_id = $2',
+      [req.params.id, req.tenant.id]
+    );
+    await client.query(`
+      INSERT INTO audit_log
+        (actor_type, actor_id, actor_username, action, entity_type, entity_id, tenant_id, old_values)
+      VALUES ('admin', $1, $2, 'network_policy_deleted', 'network_policy', $3, $4, $5::jsonb)
+    `, [req.user.id, req.user.username || null, req.params.id, req.tenant.id,
+      JSON.stringify({ name: policy.rows[0].name })]);
+    await client.query('COMMIT');
+    res.json({ success: true });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Network policy deletion failed:', err);
+    res.status(500).json({ error: 'Failed to delete network policy' });
+  } finally {
+    client.release();
+  }
+});
+
+app.get('/api/network-policies/router-script', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT id, blocked_domains, address_list_name, is_active FROM network_access_policies WHERE tenant_id = $1 ORDER BY name',
+      [req.tenant.id]
+    );
+    const script = buildRouterPolicyScript(result.rows);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="latencybill-network-policy.rsc"');
+    res.send(script);
+  } catch (err) {
+    console.error('Router policy script generation failed:', err);
+    res.status(400).json({ error: err.message || 'Could not generate RouterOS policy script' });
+  }
+});
+
+app.post('/api/customers/:id/network-policy', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  if (!uuidPattern.test(req.params.id)) return res.status(400).json({ error: 'Invalid customer ID' });
+  const policyId = req.body && req.body.policyId ? String(req.body.policyId) : null;
+  if (policyId && !uuidPattern.test(policyId)) return res.status(400).json({ error: 'Invalid policy ID' });
+
+  const client = await pool.connect();
+  let activeSessions = [];
+  let policy = null;
+  let oldPolicyId = null;
+  try {
+    await client.query('BEGIN');
+    const customerResult = await client.query(
+      'SELECT id, username, network_policy_id FROM customers WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+      [req.params.id, req.tenant.id]
+    );
+    if (!customerResult.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Customer not found' });
+    }
+    oldPolicyId = customerResult.rows[0].network_policy_id;
+    if (policyId) {
+      const policyResult = await client.query(
+        'SELECT id, name, address_list_name FROM network_access_policies WHERE id = $1 AND tenant_id = $2 AND is_active = TRUE',
+        [policyId, req.tenant.id]
+      );
+      if (!policyResult.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Active network policy not found' });
+      }
+      policy = policyResult.rows[0];
+    }
+    if (oldPolicyId === policyId) {
+      await client.query('ROLLBACK');
+      return res.json({ success: true, unchanged: true, policy });
+    }
+
+    await client.query(
+      'UPDATE customers SET network_policy_id = $1, updated_at = NOW() WHERE id = $2 AND tenant_id = $3',
+      [policyId, req.params.id, req.tenant.id]
+    );
+    const sessions = await client.query(`
+      SELECT s.id, s.session_id, s.calling_station_id, d.ip_address::text AS nas_ip,
+             d.secret AS radius_secret, d.id AS device_id, c.username
+      FROM sessions s
+      JOIN customers c ON c.id = s.customer_id AND c.tenant_id = s.tenant_id
+      LEFT JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+      WHERE s.customer_id = $1 AND s.tenant_id = $2 AND s.is_active = TRUE
+      ORDER BY s.start_time ASC
+    `, [req.params.id, req.tenant.id]);
+    activeSessions = sessions.rows;
+    await client.query(`
+      INSERT INTO audit_log
+        (actor_type, actor_id, actor_username, action, entity_type, entity_id, tenant_id, old_values, new_values)
+      VALUES ('admin', $1, $2, 'customer_network_policy_changed', 'customer', $3, $4, $5::jsonb, $6::jsonb)
+    `, [req.user.id, req.user.username || null, req.params.id, req.tenant.id,
+      JSON.stringify({ policyId: oldPolicyId }),
+      JSON.stringify({ policyId, policyName: policy ? policy.name : null })]);
+    await client.query('COMMIT');
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Customer network policy assignment failed:', err);
+    return res.status(500).json({ error: 'Failed to assign network policy' });
+  } finally {
+    client.release();
+  }
+
+  let disconnected = 0;
+  let failed = 0;
+  for (const session of activeSessions) {
+    let success = false;
+    let errorMessage = null;
+    try {
+      if (!session.nas_ip || !session.radius_secret) {
+        throw new Error('Router connection details unavailable');
+      }
+      success = await sendDisconnectRequest({
+        nas_ip: session.nas_ip,
+        session_id: session.session_id,
+        calling_station_id: session.calling_station_id,
+        username: session.username,
+        radius_secret: decryptSecret(session.radius_secret)
+      });
+      if (!success) errorMessage = 'NAS did not acknowledge the Disconnect-Request';
+    } catch (err) {
+      errorMessage = String(err.message || err).slice(0, 500);
+    }
+    try {
+      await pool.query(`
+        INSERT INTO coa_requests
+          (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
+        VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
+      `, [req.params.id, session.device_id, session.session_id, success, errorMessage, req.tenant.id]);
+      if (success) {
+        await pool.query(`
+          UPDATE sessions
+          SET is_active = FALSE, stop_time = COALESCE(stop_time, NOW()),
+              terminate_cause = 'Admin-Reset', updated_at = NOW()
+          WHERE id = $1 AND customer_id = $2 AND tenant_id = $3 AND is_active = TRUE
+        `, [session.id, req.params.id, req.tenant.id]);
+      }
+    } catch (err) {
+      console.error('Policy disconnect result could not be recorded:', err);
+      success = false;
+    }
+    if (success) disconnected++;
+    else failed++;
+  }
+
+  res.json({
+    success: failed === 0,
+    policy,
+    sessionsAttempted: activeSessions.length,
+    sessionsDisconnected: disconnected,
+    sessionsFailed: failed,
+    message: 'Policy updated. Existing sessions must reconnect to receive the new RADIUS address-list attribute.'
+  });
+});
+
+// ===========================================================================
 // PLANS
 // ===========================================================================
 app.get('/api/plans', authenticateToken, requireStaff, async (req, res) => {
