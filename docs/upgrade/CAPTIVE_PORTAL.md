@@ -43,6 +43,8 @@ Before authentication, add the hosted portal hostname (and any logo/background C
 Configure a valid HTTPS certificate for the Hotspot router and use the RouterOS HTTPS login method. The current hosted page intentionally does not calculate an HTTP-CHAP response; if RouterOS sends a CHAP challenge, the page asks the operator to configure HTTPS/PAP-compatible login rather than submitting an incorrect password response. Do not use an unencrypted public Wi-Fi login.
 
 ## Current limitations
+The terms checkbox is a client-side gate before form submission; because credentials are posted directly to the router, this version does not persist an auditable terms-acceptance record. Do not treat it as proof of consent. A future consent ledger can record acceptance metadata separately without collecting the user's password.
+
 
 - The page supports existing RADIUS username/password authentication.
 - Voucher-code-only authentication is not enabled by this stage. It requires a separate, atomic voucher-to-RADIUS account/session design and must not be simulated by treating a voucher code as a password.
