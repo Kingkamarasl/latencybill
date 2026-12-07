@@ -417,6 +417,9 @@ export interface RouterMaintenanceTask {
   deviceName?: string | null;
   ipAddress?: string | null;
   taskType: RouterMaintenanceTaskType;
+  executionStatus?: 'not_scheduled' | 'queued' | 'running' | 'succeeded' | 'failed' | 'manual_review' | 'skipped';
+  executionError?: string | null;
+  operationId?: string | null;
 }
 
 export interface RouterMaintenanceWindow {
