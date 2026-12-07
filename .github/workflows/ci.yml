@@ -50,6 +50,8 @@ jobs:
         run: npm run test:notification-claims
       - name: Run PostgreSQL automation integration tests
         run: npm run test:automation-db
+      - name: Run durable automation queue integration tests
+        run: npm run test:automation-queue
       - name: Build Platform Admin frontend
         run: |
           npm ci --prefix admin-frontend
