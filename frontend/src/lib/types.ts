@@ -291,6 +291,7 @@ export interface CaptivePortalSettings {
   primaryColor: string;
   termsText?: string;
   supportContact?: string;
+  allowedLoginOrigins: string[];
   portalUrl?: string;
   updatedAt?: string;
 }
@@ -305,6 +306,7 @@ export interface PublicCaptivePortalConfig {
   primaryColor: string;
   termsText?: string | null;
   supportContact?: string | null;
+  allowedLoginOrigins: string[];
 }
 
 export interface Voucher {
