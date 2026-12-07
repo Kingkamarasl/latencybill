@@ -114,30 +114,32 @@ async function autoRenew(now) {
   let renewed = 0;
   for (const c of candidates.rows) {
     try {
-      // Invoice first so the wallet transaction can reference it
-      const invoiceResult = await pool.query(`
-        INSERT INTO invoices (customer_id, plan_id, amount, currency, status, description, issue_date, due_date, tenant_id)
-        VALUES ($1, $2, $3, $4, 'paid', $5, $6, $6, $7)
-        RETURNING id, invoice_number
-      `, [c.id, c.plan_id, c.price, c.currency, `Auto-renewal: ${c.plan_name}`, now, c.tenant_id]);
-      const invoice = invoiceResult.rows[0];
-
+      // The invoice, wallet debit, and expiry extension are committed as one
+      // transaction inside WalletService. A stale candidate from another
+      // worker cannot charge the customer a second time.
       const result = await walletService.renewPlan({
         customerId: c.id,
         planPrice: c.price,
         tenantId: c.tenant_id,
-        invoiceId: invoice.id,
-        billingCycle: c.billing_cycle
+        billingCycle: c.billing_cycle,
+        expectedExpiryDate: c.expiry_date,
+        invoice: {
+          planId: c.plan_id,
+          amount: c.price,
+          currency: c.currency,
+          tenantId: c.tenant_id,
+          description: `Auto-renewal: ${c.plan_name}`,
+          issueDate: now
+        }
       });
 
       if (result.success) {
         renewed++;
-        console.log(`♻️  Auto-renewed ${c.username} (${invoice.invoice_number}), balance ${result.balanceAfter}`);
+        console.log(`♻️  Auto-renewed ${c.username} (${result.invoiceNumber}), balance ${result.balanceAfter}`);
         // A renewal must also lift a pending expiry-based Session-Timeout:
         // the router will re-learn the new deadline on the next re-auth, and
         // the next hourly run of this cron keeps things consistent.
       } else {
-        await pool.query("UPDATE invoices SET status = 'void' WHERE id = $1", [invoice.id]);
         console.log(`⚠️  Auto-renew skipped for ${c.username}: ${result.reason}`);
       }
     } catch (err) {
