@@ -31,7 +31,7 @@ async function main() {
   let collisionRejected = false;
   try {
     await enqueueJob(pool, {
-      jobKey: 'expiry_cron', payload: { tenantId: randomUUID() },
+      jobKey: 'expiry_cron', payload: {}, tenantId: randomUUID(),
       idempotencyKey: `${prefix}:idempotent`, maxAttempts: 3
     });
   } catch (_) { collisionRejected = true; }
