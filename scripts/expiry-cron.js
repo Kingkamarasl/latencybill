@@ -21,10 +21,12 @@
 
 require('dotenv').config();
 const { Pool } = require('pg');
+const { randomUUID } = require('crypto');
 const { sendDisconnectRequest } = require('../lib/radius-client');
 const { decryptSecret } = require('../lib/crypto-service');
 const WalletService = require('../lib/wallet-service');
 const NotificationService = require('../lib/notification-service');
+const { claimNotification, markNotificationSent, markNotificationFailed } = require('../lib/automation/notification-claims');
 
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -77,6 +79,7 @@ async function sweepStaleSessions(now) {
   if (result.rowCount > 0) {
     console.log(`🧹 Closed ${result.rowCount} stale session(s) (no update for ${STALE_SESSION_MINUTES}+ min)`);
   }
+  return result.rowCount;
 }
 
 // ---------------------------------------------------------------------------
@@ -172,16 +175,17 @@ async function sendExpiryWarnings(now) {
 
   let sent = 0;
   for (const c of expiring.rows) {
+    let claimId = null;
     try {
-      const alreadyWarned = await pool.query(`
-        SELECT 1 FROM notification_log
-        WHERE template = 'expiry_warning'
-          AND recipient_id = $1
-          AND status = 'sent'
-          AND sent_at > $2 - interval '20 hours'
-        LIMIT 1
-      `, [c.id, now]);
-      if (alreadyWarned.rows.length > 0) continue;
+      claimId = await claimNotification(pool, {
+        tenantId: c.tenant_id,
+        recipientId: c.id,
+        template: 'expiry_warning',
+        channel: 'email',
+        leaseMinutes: 15,
+        cooldownHours: 20
+      });
+      if (!claimId) continue;
 
       await notificationService.sendExpiryWarning({
         customerEmail: c.email,
@@ -190,9 +194,16 @@ async function sendExpiryWarnings(now) {
         recipientId: c.id,
         tenantId: c.tenant_id
       });
+
+      const finalized = await markNotificationSent(pool, claimId);
+      if (!finalized) throw new Error('Notification claim expired before it could be finalized');
       sent++;
       console.log(`📧 Expiry warning sent to ${c.username} <${c.email}>`);
     } catch (err) {
+      if (claimId) {
+        try { await markNotificationFailed(pool, claimId, err); }
+        catch (claimErr) { console.error('⚠️  Could not release notification claim:', claimErr.message); }
+      }
       console.error(`⚠️  Expiry warning failed for ${c.username}: ${err.message}`);
     }
   }
@@ -297,21 +308,50 @@ async function markOverdue(now) {
   if (overdueResult.rows.length > 0) {
     console.log(`📋 Marked ${overdueResult.rows.length} invoice(s) as overdue`);
   }
+  return overdueResult.rows.length;
 }
 
 // ---------------------------------------------------------------------------
 
 async function run() {
-  console.log('⏰ Expiry cron starting at', new Date().toISOString());
   const now = new Date();
+  const runKey = randomUUID();
+  const started = await pool.query(`
+    INSERT INTO automation_job_runs
+      (tenant_id, job_key, scope_key, status, attempt_count, idempotency_key, started_at)
+    VALUES ($1, 'expiry_cron', $2, 'running', 1, $3, $4)
+    RETURNING id
+  `, [TENANT_ID, TENANT_ID || 'all-tenants', runKey, now]);
+  const runId = started.rows[0].id;
 
-  await sweepStaleSessions(now);
-  await autoRenew(now);
-  await sendExpiryWarnings(now);
-  await suspendExpired(now);
-  await markOverdue(now);
+  console.log('⏰ Expiry cron starting at', now.toISOString(), 'run', runId);
+  try {
+    const summary = {
+      staleSessionsClosed: await sweepStaleSessions(now),
+      walletRenewals: await autoRenew(now),
+      expiryWarningsSent: await sendExpiryWarnings(now),
+      customersSuspended: await suspendExpired(now),
+      invoicesMarkedOverdue: await markOverdue(now)
+    };
 
-  console.log('✅ Expiry cron complete');
+    await pool.query(`
+      UPDATE automation_job_runs
+      SET status = 'succeeded', finished_at = NOW(), result = $2::jsonb,
+          error_message = NULL, updated_at = NOW()
+      WHERE id = $1
+    `, [runId, JSON.stringify(summary)]);
+
+    console.log('✅ Expiry cron complete', JSON.stringify(summary));
+    return summary;
+  } catch (err) {
+    await pool.query(`
+      UPDATE automation_job_runs
+      SET status = 'failed', finished_at = NOW(),
+          error_message = $2, updated_at = NOW()
+      WHERE id = $1
+    `, [runId, String(err.message || err).slice(0, 1000)]);
+    throw err;
+  }
 }
 
 run()
