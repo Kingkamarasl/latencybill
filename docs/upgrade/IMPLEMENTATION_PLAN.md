@@ -101,11 +101,14 @@
 - [x] Add a GitHub Actions workflow for the automation and full regression suites.
 - [x] Open draft pull request #1 for review without merging.
 - [x] Run the new lock smoke test locally with Node.js 22; all 14 checks passed.
-- [ ] Obtain a GitHub Actions run result and execute the full existing regression suite.
-- [ ] Integrate the lock helper into the expiry/renewal worker.
-- [ ] Fix API-triggered expiry scope and tenant authorization.
-- [ ] Add idempotent renewal and notification deduplication.
-- [ ] Add and rehearse additive database migrations.
+- [x] Full existing regression suite passed in GitHub Actions run #13 on the previous implementation snapshot.
+- [x] Wallet renewal is protected by a transaction-scoped PostgreSQL advisory lock and customer row lock.
+- [x] Stale renewal candidates are rejected after another worker has extended expiry.
+- [x] API-triggered expiry automation now receives the authenticated tenant ID and fails closed without tenant context.
+- [x] WalletService batch renewal requires an explicit tenant ID.
+- [ ] Confirm CI after the tenant-scope helper was added to the latest branch snapshot.
+- [ ] Add race-safe expiry-notification claims and persistent job run history.
+- [ ] Add and rehearse the additive migration required by those durable automation records.
 
 ## Explicitly out of scope until separately approved
 
