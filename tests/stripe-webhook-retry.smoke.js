@@ -39,6 +39,7 @@ async function testClaimAndLeaseFencing() {
 
 async function testVerifiedEventReplay() {
   const queries = [];
+  let paidSumReads = 0;
   const client = {
     async query(sql, params = []) {
       queries.push(sql);
@@ -50,7 +51,8 @@ async function testVerifiedEventReplay() {
         return { rows: [{ id: 'pay-1', invoice_id: 'inv-1', customer_id: 'cus-local-1', tenant_id: 'tenant-1', amount: '25.00', currency: 'USD', provider: 'stripe', intent_id: 'cs_test_1', status: 'pending' }] };
       }
       if (sql.includes('SELECT COALESCE(SUM(amount), 0) AS paid')) {
-        return { rows: [{ paid: '0.00' }] };
+        paidSumReads += 1;
+        return { rows: [{ paid: paidSumReads === 1 ? '0.00' : '25.00' }] };
       }
       if (sql.includes('UPDATE payments SET status')) return { rows: [] };
       if (sql.includes('UPDATE invoices SET status')) return { rows: [] };
