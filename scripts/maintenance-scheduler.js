@@ -53,8 +53,8 @@ async function enqueueDueMaintenanceTasks(pool, now = new Date()) {
           ELSE 5
         END,
         t.created_at ASC
-      FOR UPDATE OF t SKIP LOCKED
       LIMIT 100
+      FOR UPDATE OF t SKIP LOCKED
     `, [now]);
 
     const queued = [];
