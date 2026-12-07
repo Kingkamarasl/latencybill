@@ -579,6 +579,11 @@ export default function DeviceDetailPage() {
               ⚠ Risky section: every change takes a pre-change snapshot and arms a 5-minute auto-revert (safe mode). Confirm the revert job in the Backups tab once verified.
             </div>
           )}
+          {(section === 'hotspotProfiles' || section === 'hotspotServers') && (
+            <div className="text-xs text-blue-800 bg-blue-50 border border-blue-200 rounded p-3">
+              <strong>Captive portal configuration:</strong> edit existing RouterOS Hotspot servers and login profiles, including DNS name, login methods, RADIUS authentication/accounting and session settings. Changes affect the selected router and are protected by a pre-change backup with a 5-minute auto-revert. Portal HTML assets remain in the router's configured HTML directory; this panel does not upload or replace those files.
+            </div>
+          )}
           <div className="bg-white rounded-xl shadow border border-gray-200 p-4 space-y-3">
             <div className="flex items-center justify-between">
               <h4 className="font-semibold text-gray-800 text-sm">{SECTIONS[section].label}</h4>
