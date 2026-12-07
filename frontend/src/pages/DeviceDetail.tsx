@@ -27,6 +27,8 @@ const SECTIONS: Record<string, {
   wireguard: { label: 'WireGuard', columns: ['.id', 'name', 'listen-port', 'public-key', 'comment'], setKeys: ['comment', 'disabled', 'listen-port'] },
   wireguardPeers: { label: 'WG Peers', columns: ['.id', 'public-key', 'allowed-address', 'endpoint-address', 'endpoint-port', 'persistent-keepalive', 'comment'], addKeys: ['interface', 'public-key', 'allowed-address', 'endpoint-address', 'endpoint-port', 'persistent-keepalive', 'comment'], setKeys: ['allowed-address', 'endpoint-address', 'endpoint-port', 'persistent-keepalive', 'comment', 'disabled'], canRemove: true, risky: true },
   capsmanConfigs: { label: 'CAPsMAN Configs', columns: ['.id', 'name', 'ssid', 'channel', 'country'], setKeys: ['ssid', 'channel', 'country', 'tx-power', 'comment'] },
+  hotspotServers: { label: 'Hotspot Servers', columns: ['.id', 'name', 'interface', 'profile', 'address-pool', 'disabled'], setKeys: ['name', 'interface', 'profile', 'address-pool', 'idle-timeout', 'keepalive-timeout', 'login-timeout', 'disabled'], risky: true },
+  hotspotProfiles: { label: 'Captive Portal Profiles', columns: ['.id', 'name', 'dns-name', 'hotspot-address', 'html-directory', 'login-by', 'use-radius', 'radius-accounting'], setKeys: ['name', 'dns-name', 'hotspot-address', 'html-directory', 'html-directory-override', 'login-by', 'http-cookie-lifetime', 'use-radius', 'radius-accounting', 'radius-interim-update', 'rate-limit', 'split-user-domain', 'trial-uptime-limit', 'trial-uptime-reset', 'trial-user-profile'], risky: true },
 };
 
 type RecoveryVerification = {
