@@ -543,13 +543,14 @@ app.patch('/api/customers/:id', authenticateToken, requireRole('admin', 'operato
   }
 });
 
+const { canUnblockSubscriber, normalizeBlockReason } = require('./lib/subscriber-controls');
+
 // Subscriber block/unblock controls. Blocking rejects future RADIUS logins and
 // sends Disconnect-Requests for every current session. Failed disconnects stay
 // active in accounting so operators can see and retry them.
 app.post('/api/customers/:id/block', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
   const client = await pool.connect();
-  const reason = typeof (req.body || {}).reason === 'string'
-    ? req.body.reason.trim().slice(0, 250) : '';
+  const reason = normalizeBlockReason((req.body || {}).reason);
   try {
     await client.query('BEGIN');
     const selected = await client.query(`
@@ -661,7 +662,6 @@ app.post('/api/customers/:id/unblock', authenticateToken, requireRole('admin', '
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Customer is not blocked or suspended' });
     }
-    const deadline = graceDeadline(customer);
     const overdue = await client.query(`
       SELECT EXISTS (
         SELECT 1 FROM invoices
@@ -670,9 +670,10 @@ app.post('/api/customers/:id/unblock', authenticateToken, requireRole('admin', '
           AND due_date IS NOT NULL AND due_date < NOW()
       ) AS has_overdue
     `, [customer.id, req.tenant.id]);
-    if ((deadline && deadline.getTime() <= Date.now()) || overdue.rows[0].has_overdue) {
+    const eligibility = canUnblockSubscriber(customer, overdue.rows[0].has_overdue);
+    if (!eligibility.ok) {
       await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'Customer has expired access or an overdue invoice. Resolve billing before unblocking.' });
+      return res.status(409).json({ error: eligibility.error });
     }
     const updated = await client.query(`
       UPDATE customers
