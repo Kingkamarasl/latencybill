@@ -54,6 +54,10 @@ export default function ConnectedUsers() {
   }), [users]);
 
   async function handleToggleAccess(user: ConnectedUser) {
+    if (!['active', 'suspended'].includes(user.customer_status)) {
+      setError('This account must be renewed/reactivated through billing before access can be changed.');
+      return;
+    }
     const blocked = user.customer_status === 'active';
     if (!confirm(blocked
       ? `Block ${user.username} and disconnect all active sessions?`
@@ -144,9 +148,9 @@ export default function ConnectedUsers() {
                     <td className="px-4 py-3 text-sm text-gray-700"><div>{formatBytes(user.input_octets)} up</div><div>{formatBytes(user.output_octets)} down</div></td>
                     <td className="px-4 py-3"><span className={`rounded-full px-2 py-1 text-xs font-medium ${user.customer_status === 'active' ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700'}`}>{user.customer_status}</span></td>
                     <td className="px-4 py-3"><div className="flex flex-wrap gap-2">
-                      <button onClick={() => void handleToggleAccess(user)} disabled={busy === user.id}
+                      <button onClick={() => void handleToggleAccess(user)} disabled={busy === user.id || !['active', 'suspended'].includes(user.customer_status)}
                         className={`rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${user.customer_status === 'active' ? 'bg-amber-50 text-amber-800 hover:bg-amber-100' : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'}`}>
-                        {busy === user.id ? 'Updating…' : user.customer_status === 'active' ? 'Block account' : 'Unblock'}
+                        {busy === user.id ? 'Updating…' : user.customer_status === 'active' ? 'Block account' : user.customer_status === 'suspended' ? 'Unblock' : 'Renew required'}
                       </button>
                       <button onClick={() => void handleDisconnect(user)} disabled={busy === user.id}
                         className="inline-flex items-center gap-1 rounded-lg bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50">
