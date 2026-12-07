@@ -85,7 +85,7 @@ export default function Automation() {
       <div className="row">
         {[
           ['Runs · 24 hours', metrics?.runs_24h ?? '—'],
-          ['Running now', metrics?.running ?? '—'],
+          ['Running now', queueMetrics?.running ?? '—'],
           ['Queued · queue', queueMetrics?.queued ?? '—'],
           ['Dead-lettered', queueMetrics?.dead ?? '—'],
           ['Failed · 24 hours', metrics?.failed_24h ?? '—'],
