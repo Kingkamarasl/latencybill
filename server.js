@@ -2761,6 +2761,73 @@ app.get('/api/devices/:id/discovery', authenticateToken, requireStaff, nasFlag, 
   }
 });
 
+// --- Read-only fleet firmware inventory -------------------------------------
+app.get('/api/devices/maintenance/inventory', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const [countResult, deviceResult] = await Promise.all([
+      pool.query('SELECT COUNT(*)::int AS total FROM mikrotik_devices WHERE tenant_id = $1', [req.tenant.id]),
+      pool.query(`
+        SELECT id, name, ip_address, model, wg_enabled, wg_tunnel_ip
+        FROM mikrotik_devices
+        WHERE tenant_id = $1
+        ORDER BY name ASC
+        LIMIT 200
+      `, [req.tenant.id])
+    ]);
+    const devices = deviceResult.rows;
+    const inventory = new Array(devices.length);
+    let cursor = 0;
+    const worker = async () => {
+      while (true) {
+        const index = cursor++;
+        if (index >= devices.length) return;
+        const device = devices[index];
+        try {
+          const firmware = await routerosService.runAction(device, 'checkUpgrade');
+          inventory[index] = {
+            deviceId: device.id,
+            name: device.name,
+            ipAddress: device.ip_address,
+            model: device.model || null,
+            wireguard: Boolean(device.wg_enabled),
+            tunnelIp: device.wg_tunnel_ip || null,
+            reachable: true,
+            ...firmware
+          };
+        } catch (err) {
+          inventory[index] = {
+            deviceId: device.id,
+            name: device.name,
+            ipAddress: device.ip_address,
+            model: device.model || null,
+            wireguard: Boolean(device.wg_enabled),
+            tunnelIp: device.wg_tunnel_ip || null,
+            reachable: false,
+            status: 'unreachable',
+            installedVersion: null,
+            latestVersion: null,
+            channel: null,
+            updateAvailable: null,
+            checkedAt: new Date().toISOString(),
+            error: String(err.message || 'Firmware check failed').slice(0, 300)
+          };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, devices.length) }, () => worker()));
+    res.json({
+      checkedAt: new Date().toISOString(),
+      total: countResult.rows[0].total,
+      scanned: inventory.length,
+      truncated: countResult.rows[0].total > inventory.length,
+      devices: inventory
+    });
+  } catch (err) {
+    console.error('Router maintenance inventory failed:', err);
+    res.status(500).json({ error: 'Failed to build router maintenance inventory' });
+  }
+});
+
 // --- Actions -----------------------------------------------------------------
 
 app.post('/api/devices/:id/actions', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
