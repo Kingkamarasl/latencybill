@@ -1705,7 +1705,7 @@ app.put('/api/portal/settings', authenticateToken, requireRole('admin', 'operato
         updated_at = NOW()
       RETURNING enabled, portal_title, welcome_message, logo_url, background_url,
                 primary_color, terms_text, support_contact, updated_at
-    `, [req.tenant.id, body.enabled, title, welcomeMessage, logoUrl, backgroundUrl,
+    `, [req.tenant.id, enabled, title, welcomeMessage, logoUrl, backgroundUrl,
       primaryColor, termsText || null, supportContact || null, req.user.id]);
     await pool.query(`
       INSERT INTO audit_log
