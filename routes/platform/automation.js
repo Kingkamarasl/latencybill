@@ -73,7 +73,22 @@ function registerPlatformAutomationRoutes(router, { pool, auditService, guards }
     if (jobKey && !/^[a-z0-9_.-]{1,100}$/i.test(jobKey)) return res.status(400).json({ error: 'Invalid job key filter' });
     if (tenantId && !UUID_RE.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant ID filter' });
     if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 100) return res.status(400).json({ error: 'limit must be between 1 and 100' });
-    if (cursor && !/^\d{1,20}$/.test(cursor)) return res.status(400).json({ error: 'Invalid pagination cursor' });
+    if (cursor) {
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(cursor)) return res.status(400).json({ error: 'Invalid pagination cursor' });
+      try {
+        const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
+        const separator = decoded.lastIndexOf('|');
+        const date = new Date(decoded.slice(0, separator));
+        const id = decoded.slice(separator + 1);
+        if (separator < 0 || !Number.isFinite(date.getTime()) || !UUID_RE.test(id) || Buffer.from(decoded).toString('base64url') !== cursor) {
+          return res.status(400).json({ error: 'Invalid pagination cursor' });
+        }
+        cursorCreatedAt = date.toISOString();
+        cursorId = id;
+      } catch (_) {
+        return res.status(400).json({ error: 'Invalid pagination cursor' });
+      }
+    }
 
     const result = await pool.query(`
       SELECT id, tenant_id, job_key, scope_key, status, attempt_count, max_attempts,
