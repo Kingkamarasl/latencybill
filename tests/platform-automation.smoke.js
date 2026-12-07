@@ -8,6 +8,7 @@ const calls = [];
 const pool = {
   async query(sql, params = []) {
     calls.push({ sql, params });
+    if (sql.includes('FROM automation_jobs')) return { rows: [{ queued: 2, running: 1, dead: 1, oldest_queued_at: null }] };
     if (sql.includes('COUNT(*) FILTER')) return { rows: [{ runs_24h: 4, running: 1, queued: 0, failed_24h: 1, failed_total: 2, last_run_at: null }] };
     if (sql.includes('WHERE status = \'failed\'') && sql.includes('LIMIT 5')) return { rows: [{ id: RUN_ID, job_key: 'expiry_cron', scope_key: 'all-tenants', status: 'failed', error_message: 'token=abc123', created_at: new Date() }] };
     if (sql.includes('GROUP BY job_key')) return { rows: [{ job_key: 'expiry_cron', runs_24h: 4, failed_24h: 1, last_run_at: null }] };
@@ -58,11 +59,17 @@ async function call(method, path, req = {}) {
   const summary = await call('GET', '/automation/summary');
   assert.equal(summary.statusCode, 200);
   assert.equal(summary.body.metrics.runs_24h, 4);
+  assert.equal(summary.body.queue.dead, 1);
   assert.equal(summary.body.recentFailures[0].error_message, 'token=[redacted]');
 
   const detail = await call('GET', '/automation/jobs/:id', { params: { id: RUN_ID } });
   assert.equal(detail.statusCode, 200);
   assert.equal(detail.body.job.error_message, 'password=[redacted]');
+
+  const invalidQueueFilter = await call('GET', '/automation/queue', { query: { status: 'unknown' } });
+  assert.equal(invalidQueueFilter.statusCode, 400);
+  const queue = await call('GET', '/automation/queue', { query: { status: 'dead' } });
+  assert.equal(queue.statusCode, 200);
 
   const invalidId = await call('GET', '/automation/jobs/:id', { params: { id: 'not-a-uuid' } });
   assert.equal(invalidId.statusCode, 400);
@@ -78,6 +85,8 @@ async function call(method, path, req = {}) {
   allowed = false;
   const forbidden = await call('GET', '/automation/summary');
   assert.equal(forbidden.statusCode, 403);
+  const forbiddenQueue = await call('GET', '/automation/queue');
+  assert.equal(forbiddenQueue.statusCode, 403);
 
   console.log('platform-automation: all checks passed');
 })().catch((err) => { console.error(err); process.exit(1); });
