@@ -34,6 +34,7 @@ async function call(method, path, req = {}) {
   const layer = router.stack.find((item) => item.route && item.route.path === path && item.route.methods[method.toLowerCase()]);
   assert.ok(layer, `route exists: ${method} ${path}`);
   const stack = layer.route.stack;
+  const request = { method, params: req.params || {}, query: req.query || {}, headers: {}, ip: '127.0.0.1', ...req };
   let index = 0;
   const res = await new Promise((resolve, reject) => {
     const response = makeRes(() => resolve(response));
@@ -42,7 +43,7 @@ async function call(method, path, req = {}) {
       const handler = stack[index++];
       if (!handler) return resolve();
       try {
-        const value = handler.handle({ method, params: req.params || {}, query: req.query || {}, headers: {}, ...req }, response, next);
+        const value = handler.handle(request, response, next);
         if (value && typeof value.then === 'function') value.catch(reject);
       } catch (err) { reject(err); }
     };
