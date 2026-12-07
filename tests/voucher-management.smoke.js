@@ -1,5 +1,6 @@
 const assert = require('assert');
-const { validateVoucherBatchInput } = require('../lib/voucher-management');\nconst planId = '55555555-5555-4555-8555-555555555555';
+const { validateVoucherBatchInput } = require('../lib/voucher-management');
+const planId = '55555555-5555-4555-8555-555555555555';
 
 const valid = validateVoucherBatchInput({
   count: '25', planId: planId, amountPaid: '4.50',
