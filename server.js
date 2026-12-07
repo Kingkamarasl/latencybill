@@ -697,6 +697,60 @@ app.post('/api/customers/:id/unblock', authenticateToken, requireRole('admin', '
   }
 });
 
+app.get('/api/customers/:id/activity', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const customerResult = await pool.query(`
+      SELECT c.id, c.username, c.status, c.mac_address, c.expiry_date,
+             c.blocked_at, c.block_reason, p.name AS plan_name
+      FROM customers c
+      LEFT JOIN plans p ON p.id = c.plan_id AND p.tenant_id = c.tenant_id
+      WHERE c.id = $1 AND c.tenant_id = $2
+    `, [req.params.id, req.tenant.id]);
+    if (!customerResult.rows.length) return res.status(404).json({ error: 'Customer not found' });
+
+    const [summary, sessions, accounting] = await Promise.all([
+      pool.query(`
+        SELECT COUNT(*)::int AS total_sessions,
+               COUNT(*) FILTER (WHERE is_active = TRUE)::int AS active_sessions,
+               COALESCE(SUM(input_octets), 0)::bigint AS total_download_octets,
+               COALESCE(SUM(output_octets), 0)::bigint AS total_upload_octets,
+               MAX(start_time) AS last_connected_at
+        FROM sessions
+        WHERE customer_id = $1 AND tenant_id = $2
+      `, [req.params.id, req.tenant.id]),
+      pool.query(`
+        SELECT s.id, s.session_id, s.calling_station_id, s.framed_ip_address,
+               s.input_octets, s.output_octets, s.start_time, s.stop_time,
+               s.is_active, s.terminate_cause, d.name AS device_name, d.ip_address AS router_ip
+        FROM sessions s
+        LEFT JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+        WHERE s.customer_id = $1 AND s.tenant_id = $2
+        ORDER BY s.start_time DESC
+        LIMIT 100
+      `, [req.params.id, req.tenant.id]),
+      pool.query(`
+        SELECT ar.session_id, ar.acct_status_type, ar.acct_input_octets,
+               ar.acct_output_octets, ar.acct_session_time, ar.acct_terminate_cause,
+               ar.nas_ip_address, ar.calling_station_id, ar.framed_ip_address, ar.received_at
+        FROM accounting_records ar
+        WHERE ar.tenant_id = $1 AND ar.username = $2
+        ORDER BY ar.received_at DESC
+        LIMIT 200
+      `, [req.tenant.id, customerResult.rows[0].username])
+    ]);
+
+    return res.json({
+      customer: customerResult.rows[0],
+      summary: summary.rows[0],
+      sessions: sessions.rows,
+      accounting: accounting.rows
+    });
+  } catch (err) {
+    console.error('Load subscriber activity failed:', err);
+    return res.status(500).json({ error: 'Failed to load subscriber activity' });
+  }
+});
+
 // ===========================================================================
 // PLANS
 // ===========================================================================
