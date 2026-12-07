@@ -1519,6 +1519,105 @@ app.post('/api/vouchers/generate', authenticateToken, requireRole('admin', 'oper
   }
 });
 
+// Voucher batch summaries and safe bulk lifecycle actions.
+app.get('/api/vouchers/batches', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT v.batch_id,
+             COUNT(*)::int AS total_count,
+             COUNT(*) FILTER (WHERE v.status = 'unused')::int AS unused_count,
+             COUNT(*) FILTER (WHERE v.status = 'disabled')::int AS disabled_count,
+             COUNT(*) FILTER (WHERE v.status = 'redeemed')::int AS redeemed_count,
+             COUNT(*) FILTER (WHERE v.status = 'expired')::int AS expired_count,
+             COALESCE(SUM(v.amount_paid), 0)::numeric(14,2) AS face_value_total,
+             MIN(v.created_at) AS created_at,
+             MAX(v.created_at) AS latest_created_at,
+             MAX(p.name) AS plan_name,
+             MAX(v.currency) AS currency
+      FROM vouchers v
+      LEFT JOIN plans p ON p.id = v.plan_id AND p.tenant_id = v.tenant_id
+      WHERE v.tenant_id = $1
+      GROUP BY v.batch_id
+      ORDER BY MAX(v.created_at) DESC
+      LIMIT 500
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('List voucher batches failed:', err);
+    res.status(500).json({ error: 'Failed to fetch voucher batches' });
+  }
+});
+
+app.post('/api/vouchers/batches/:batchId/action', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  const batchId = String(req.params.batchId || '').trim();
+  const action = String((req.body || {}).action || '').trim().toLowerCase();
+  if (!batchId || batchId.length > 100) return res.status(400).json({ error: 'Invalid batch ID' });
+  if (!['disable', 'enable', 'expire'].includes(action)) {
+    return res.status(400).json({ error: 'Action must be disable, enable or expire' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query(
+      'SELECT id FROM vouchers WHERE tenant_id = $1 AND batch_id = $2 FOR UPDATE',
+      [req.tenant.id, batchId]
+    );
+    if (!locked.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Voucher batch not found' });
+    }
+
+    let result;
+    if (action === 'disable') {
+      result = await client.query(`
+        UPDATE vouchers
+        SET status = 'disabled', disabled_at = NOW(), disabled_by = $3
+        WHERE tenant_id = $1 AND batch_id = $2 AND status = 'unused'
+        RETURNING id
+      `, [req.tenant.id, batchId, req.user.id]);
+    } else if (action === 'enable') {
+      await client.query(`
+        UPDATE vouchers SET status = 'expired'
+        WHERE tenant_id = $1 AND batch_id = $2 AND status = 'disabled'
+          AND expires_at IS NOT NULL AND expires_at <= NOW()
+      `, [req.tenant.id, batchId]);
+      result = await client.query(`
+        UPDATE vouchers
+        SET status = 'unused', disabled_at = NULL, disabled_by = NULL
+        WHERE tenant_id = $1 AND batch_id = $2 AND status = 'disabled'
+          AND (expires_at IS NULL OR expires_at > NOW())
+        RETURNING id
+      `, [req.tenant.id, batchId]);
+    } else {
+      result = await client.query(`
+        UPDATE vouchers
+        SET status = 'expired', disabled_at = COALESCE(disabled_at, NOW())
+        WHERE tenant_id = $1 AND batch_id = $2 AND status IN ('unused', 'disabled')
+        RETURNING id
+      `, [req.tenant.id, batchId]);
+    }
+
+    await client.query(`
+      INSERT INTO audit_log
+        (actor_type, actor_id, actor_username, action, entity_type, tenant_id, new_values)
+      VALUES ($1, $2, $3, $4, 'voucher_batch', $5, $6::jsonb)
+    `, [
+      req.user.role === 'admin' ? 'admin' : 'admin',
+      req.user.id, req.user.username || null, 'voucher_batch_' + action,
+      req.tenant.id, JSON.stringify({ batchId, affectedCount: result.rowCount })
+    ]);
+    await client.query('COMMIT');
+    return res.json({ batchId, action, affectedCount: result.rowCount });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Voucher batch action failed:', err);
+    return res.status(500).json({ error: 'Voucher batch action failed' });
+  } finally {
+    client.release();
+  }
+});
+
 // List vouchers
 app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
   try {
