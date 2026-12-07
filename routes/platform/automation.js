@@ -81,7 +81,7 @@ function registerPlatformAutomationRoutes(router, { pool, auditService, guards }
       WHERE ($1::text IS NULL OR status = $1)
         AND ($2::text IS NULL OR job_key = $2)
         AND ($3::uuid IS NULL OR tenant_id = $3)
-        AND ($4::bigint IS NULL OR id < $4)
+        AND ($4::uuid IS NULL OR id < $4)
       ORDER BY id DESC
       LIMIT $5
     `, [status, jobKey, tenantId, cursor, limitRaw + 1]);
