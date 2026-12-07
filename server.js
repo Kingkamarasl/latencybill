@@ -2896,18 +2896,26 @@ app.post('/api/devices/:id/actions', authenticateToken, requireRole('admin', 'op
       const dispatched = ['reboot', 'installUpgrade'].includes(action) && result.sent === true;
       const status = dispatched ? 'dispatched' : 'succeeded';
       const summary = { sent: result.sent === true, ok: result.ok === true, note: result.note || null };
-      await pool.query(`
-        UPDATE router_operations
-        SET status = $1, dispatched_at = CASE WHEN $1 = 'dispatched' THEN NOW() ELSE dispatched_at END,
-            completed_at = CASE WHEN $1 = 'succeeded' THEN NOW() ELSE completed_at END,
-            result_summary = $2::jsonb
-        WHERE id = $3 AND tenant_id = $4
-      `, [status, JSON.stringify(summary), operationId, req.tenant.id]);
-      await pool.query(`
-        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
-        VALUES ($1, $2, $3, $4::jsonb)
-      `, [operationId, req.tenant.id, status, JSON.stringify(summary)]);
-      return res.json({ ...result, operationId });
+      let operationTrackingWarning = null;
+      try {
+        await pool.query(`
+          UPDATE router_operations
+          SET status = $1, dispatched_at = CASE WHEN $1 = 'dispatched' THEN NOW() ELSE dispatched_at END,
+              completed_at = CASE WHEN $1 = 'succeeded' THEN NOW() ELSE completed_at END,
+              result_summary = $2::jsonb
+          WHERE id = $3 AND tenant_id = $4
+        `, [status, JSON.stringify(summary), operationId, req.tenant.id]);
+        await pool.query(`
+          INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+          VALUES ($1, $2, $3, $4::jsonb)
+        `, [operationId, req.tenant.id, status, JSON.stringify(summary)]);
+      } catch (trackingErr) {
+        // The router command may already have run. Never turn a dispatched
+        // maintenance command into an apparent failure that invites a retry.
+        console.error('Router operation tracking update failed:', trackingErr);
+        operationTrackingWarning = 'Router action was sent, but its final dispatch state could not be saved. Check operation history before retrying.';
+      }
+      return res.json({ ...result, operationId, ...(operationTrackingWarning ? { operationTrackingWarning } : {}) });
     }
 
     res.json(result);
