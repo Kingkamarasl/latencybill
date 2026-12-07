@@ -13,7 +13,7 @@ function check(name, cond) {
 }
 
 // --- Stub pool ---------------------------------------------------------------
-function makeStubPool({ balance = 100, customerRows = [], expiryDate = null, lockAcquired = true } = {}) {
+function makeStubPool({ balance = 100, customerRows = [], expiryDate = null, lockAcquired = true, existingRenewal = null } = {}) {
   const queries = [];
   const client = {
     async query(sql, params) {
@@ -29,6 +29,7 @@ function makeStubPool({ balance = 100, customerRows = [], expiryDate = null, loc
           expiry_date: matched ? matched.expiry_date : expiryDate
         }] };
       }
+      if (/FROM wallet_transactions/.test(sql)) return { rows: existingRenewal ? [existingRenewal] : [] };
       if (/INSERT INTO invoices/.test(sql)) return { rows: [{ id: 'inv-auto-1', invoice_number: 'INV-AUTO-1' }] };
       if (/INSERT INTO wallet_transactions/.test(sql)) return { rows: [{ id: 'tx-1' }] };
       return { rows: [] };
@@ -84,6 +85,26 @@ function findQuery(queries, pattern) {
     const tx = findQuery(pool.clientQueries, /INSERT INTO wallet_transactions/);
     check('wallet transaction records negative amount', tx && tx.params[2] === -10);
     check('wallet transaction references the invoice', tx && tx.params[4] === 'inv-1');
+  }
+
+  // --- renewPlan: repeated invoice reference cannot debit twice ---------------
+  {
+    const pool = makeStubPool({
+      balance: 90,
+      existingRenewal: { id: 'tx-existing', balance_after: '90.00' }
+    });
+    const svc = new WalletService(pool);
+    const res = await svc.renewPlan({
+      customerId: 'cust-1',
+      planPrice: 10,
+      tenantId: 'ten-1',
+      invoiceId: 'inv-1',
+      billingCycle: 'daily'
+    });
+    check('existing invoice renewal is idempotent success', res.success === true && res.alreadyProcessed === true);
+    check('existing invoice renewal returns original transaction', res.transactionId === 'tx-existing');
+    check('existing invoice renewal does not debit again', !findQuery(pool.clientQueries, /INSERT INTO wallet_transactions/));
+    check('existing invoice renewal does not extend expiry again', !findQuery(pool.clientQueries, /SET expiry_date =/));
   }
 
   // --- renewPlan: invoice, debit and expiry are one idempotent transaction -----
