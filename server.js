@@ -1057,7 +1057,8 @@ app.get('/api/sessions', authenticateToken, requireStaff, async (req, res) => {
     let query = `
       SELECT s.id, s.session_id, s.calling_station_id, s.framed_ip_address,
              s.input_octets, s.output_octets, s.start_time, s.stop_time,
-             s.is_active, c.username AS customer_name, d.name AS device_name
+             s.is_active, c.id AS customer_id, c.status AS customer_status,
+             c.username AS customer_name, d.name AS device_name
       FROM sessions s
       JOIN customers c ON s.customer_id = c.id
       JOIN mikrotik_devices d ON s.device_id = d.id
