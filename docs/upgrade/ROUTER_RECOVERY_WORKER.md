@@ -47,3 +47,9 @@ The report can be exported as CSV from the browser. It is generated on demand an
 This stage does not change update channels, install packages, reboot routers or schedule maintenance. Compatibility decisions and scheduled maintenance require a separate approval workflow with per-router preflight checks, backup validation, maintenance windows, explicit operator approval and durable recovery tracking.
 
 The inventory also reads RouterOS architecture and board identity plus RouterBOOT current/upgrade firmware values when the hardware exposes them. A RouterBOOT firmware difference is reported separately from a RouterOS package update; this page does not execute `/system/routerboard/upgrade`. These values are preflight evidence, not a definitive hardware support verdict. Unsupported RouterBOARD metadata remains unknown rather than being treated as a failure.
+
+## Plan-only maintenance windows
+
+Migration `012_router_maintenance_windows.sql` adds tenant-scoped maintenance windows and router task assignments. Operators can create future plans for firmware review, RouterOS upgrade, RouterBOOT firmware upgrade, reboot or configuration backup, and cancel a plan before execution. The API validates explicit timezone-bearing timestamps, a future start, a maximum 24-hour window, tenant ownership of every router, duplicate tasks and overlapping planned windows for the same router.
+
+**Important:** these are planning records only. There is no scheduler worker or automatic command dispatch for these task types yet. The task names describe the intended work; creating a plan or cancelling it never contacts a router. Actual scheduled execution must be implemented separately with per-task approval, a fresh preflight, configuration snapshot validation, concurrency limits, maintenance-window enforcement, durable operation records and recovery verification.
