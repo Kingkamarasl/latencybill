@@ -41,6 +41,7 @@ const { createAuthV2Router } = require('./routes/auth-v2');
 const { generateInvoiceBuffer } = require('./lib/pdf-invoice');
 const { TenantContext } = require('./lib/tenant-middleware');
 const WalletService = require('./lib/wallet-service');
+const { tenantScopedEnvironment } = require('./lib/automation/tenant-scope');
 const SupportService = require('./lib/support-service');
 const FeatureFlags = require('./lib/feature-flags');
 const { EnrollmentService, generateRouterSecret, generateApiPassword, createRateLimiter } = require('./lib/enrollment-service');
@@ -3029,7 +3030,7 @@ app.post('/api/expiry-cron', authenticateToken, requireRole('admin'), async (req
     // CLI's trusted all-tenant mode. Pass the authenticated tenant explicitly.
     const result = await new Promise((resolve, reject) => {
       execFile('node', [scriptPath], {
-        env: { ...process.env, TENANT_ID: String(tenantId) },
+        env: tenantScopedEnvironment(process.env, tenantId),
         timeout: 30000,
         maxBuffer: 1024 * 1024,
         encoding: 'utf8'
