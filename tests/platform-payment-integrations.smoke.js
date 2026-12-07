@@ -1,4 +1,6 @@
 const assert = require('node:assert/strict');
+const express = require('express');
+const { registerPlatformPaymentIntegrationRoutes } = require('../routes/platform/payment-integrations');
 const { PlatformPaymentIntegrations } = require('../lib/platform-payment-integrations');
 
 const previousKey = process.env.CREDS_ENC_KEY;
@@ -85,6 +87,47 @@ function makePool() {
   assert.equal(disabled.enabled, false);
   assert.equal(await service.runtimeConfig('stripe'), null);
   assert.equal((await service.list()).length, 1);
+
+  // Platform endpoints require distinct read and credential-management permissions.
+  let permissions = new Set();
+  const guardedRouter = express.Router();
+  const guards = {
+    requireStaffSession: (req, _res, next) => { req.staff = { id: 'staff-1', email: 'owner@example.test' }; next(); },
+    requirePerm: (permission) => (req, res, next) => permissions.has(permission)
+      ? next()
+      : res.status(403).json({ error: 'Missing required permission' })
+  };
+  const guardedPool = { async query() { throw new Error('database must not be reached when permission is missing'); } };
+  registerPlatformPaymentIntegrationRoutes(guardedRouter, { pool: guardedPool, auditService: null, guards });
+  async function invoke(method, routePath) {
+    const layer = guardedRouter.stack.find((item) => item.route && item.route.path === routePath && item.route.methods[method.toLowerCase()]);
+    assert.ok(layer);
+    const stack = layer.route.stack;
+    const req = { method, params: { provider: 'stripe' }, query: {}, body: {}, headers: {}, ip: '127.0.0.1' };
+    let index = 0;
+    return new Promise((resolve, reject) => {
+      const res = {
+        statusCode: 200, body: null,
+        status(code) { this.statusCode = code; return this; },
+        json(body) { this.body = body; resolve(this); return this; }
+      };
+      const next = (err) => {
+        if (err) return reject(err);
+        const handler = stack[index++];
+        if (!handler) return resolve(res);
+        try {
+          const value = handler.handle(req, res, next);
+          if (value && typeof value.then === 'function') value.catch(reject);
+        } catch (err) { reject(err); }
+      };
+      next();
+    });
+  }
+  const readDenied = await invoke('GET', '/integrations/payments');
+  assert.equal(readDenied.statusCode, 403);
+  permissions.add('finance.view');
+  const writeDenied = await invoke('PUT', '/integrations/payments/:provider');
+  assert.equal(writeDenied.statusCode, 403);
 
   if (previousKey === undefined) delete process.env.CREDS_ENC_KEY;
   else process.env.CREDS_ENC_KEY = previousKey;

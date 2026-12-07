@@ -19,6 +19,14 @@ function registerPlatformPaymentIntegrationRoutes(router, { pool, auditService, 
   }));
 
   router.put('/integrations/payments/:provider', limiter, requireStaffSession, requirePerm('finance.gateway_keys'), wrap(async (req, res) => {
+    if (req.body && req.body.enabled === true) {
+      try { require.resolve('stripe'); }
+      catch (_) {
+        const err = new Error('Install and lock the Stripe Node SDK in the deployment before enabling Stripe');
+        err.status = 503;
+        throw err;
+      }
+    }
     const integration = await service.save(req.params.provider, req.body || {}, req.staff.id);
     if (auditService) {
       await auditService.log({

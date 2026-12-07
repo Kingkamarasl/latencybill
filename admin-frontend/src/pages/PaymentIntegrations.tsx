@@ -111,7 +111,7 @@ export default function PaymentIntegrations() {
         <input type="password" autoComplete="new-password" value={webhookSecret} onChange={(e) => setWebhookSecret(e.target.value)} placeholder="whsec_…" />
 
         <p className="muted">
-          Encryption requires CREDS_ENC_KEY on the server. Use separate test and live credentials, and register the webhook endpoint with Stripe before enabling live payments.
+          Encryption requires CREDS_ENC_KEY on the server. The deployment must also include the Stripe Node SDK. Use separate test and live credentials, and register the webhook endpoint with Stripe before enabling live payments.
         </p>
 
         <div className="spread">
@@ -121,7 +121,7 @@ export default function PaymentIntegrations() {
           <div>
             <button className="primary" disabled={saving} onClick={() => void save(true)}>{saving ? 'Saving…' : 'Save and enable'}</button>
             {enabled && <button disabled={saving} onClick={() => void disable()}>Disable</button>}
-            {!enabled && integration && <button disabled={saving} onClick={() => void save(false)}>Save without enabling</button>}
+            {!enabled && <button disabled={saving} onClick={() => void save(false)}>Save without enabling</button>}
           </div>
         </div>
       </div>
