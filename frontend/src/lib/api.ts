@@ -75,8 +75,8 @@ export const createNetworkPolicy = (data: { name: string; description: string; b
 export const updateNetworkPolicy = (id: string, data: { name: string; description: string; blockedDomains: string[] }) =>
   api.put<NetworkPolicy>(`/api/network-policies/${id}`, data);
 export const deleteNetworkPolicy = (id: string) => api.delete(`/api/network-policies/${id}`);
-export const getNetworkPolicyRouterScript = () =>
-  api.get<string>('/api/network-policies/router-script', { responseType: 'text' });
+export const getNetworkPolicyRouterScript = (deviceId: string) =>
+  api.get<string>('/api/network-policies/router-script', { params: { deviceId }, responseType: 'text' });
 export const assignCustomerNetworkPolicy = (customerId: string, policyId: string | null) =>
   api.post<{ success: boolean; policy: NetworkPolicy | null; sessionsAttempted: number; sessionsDisconnected: number; sessionsFailed: number; message: string }>(
     `/api/customers/${customerId}/network-policy`, { policyId }
