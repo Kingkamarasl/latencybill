@@ -1509,8 +1509,8 @@ app.get('/api/vouchers/batches', authenticateToken, requireStaff, async (req, re
              COALESCE(SUM(v.amount_paid), 0)::numeric(14,2) AS face_value_total,
              MIN(v.created_at) AS created_at,
              MAX(v.created_at) AS latest_created_at,
-             MAX(p.name) AS plan_name,
-             MAX(v.currency) AS currency
+             CASE WHEN COUNT(DISTINCT p.name) = 1 THEN MAX(p.name) ELSE 'Mixed plans' END AS plan_name,
+             CASE WHEN COUNT(DISTINCT v.currency) = 1 THEN MAX(v.currency) ELSE 'MIX' END AS currency
       FROM vouchers v
       LEFT JOIN plans p ON p.id = v.plan_id AND p.tenant_id = v.tenant_id
       WHERE v.tenant_id = $1
