@@ -2772,7 +2772,9 @@ app.get('/api/devices/maintenance/windows', authenticateToken, requireStaff, nas
         w.created_at, w.updated_at,
         COALESCE(json_agg(json_build_object(
           'id', t.id, 'deviceId', t.device_id, 'deviceName', d.name,
-          'ipAddress', d.ip_address, 'taskType', t.task_type
+          'ipAddress', d.ip_address, 'taskType', t.task_type,
+          'executionStatus', t.execution_status, 'executionError', t.execution_error,
+          'operationId', t.operation_id
         ) ORDER BY d.name, t.task_type) FILTER (WHERE t.id IS NOT NULL), '[]'::json) AS tasks
       FROM router_maintenance_windows w
       LEFT JOIN router_maintenance_tasks t ON t.window_id = w.id AND t.tenant_id = w.tenant_id
@@ -2856,7 +2858,7 @@ app.post('/api/devices/maintenance/windows/:id/approve', authenticateToken, requ
   try {
     await client.query('BEGIN');
     const windowResult = await client.query(`
-      SELECT id, starts_at, ends_at, status, approval_status
+      SELECT id, starts_at, ends_at, status, approval_status, approved_by, approved_at
       FROM router_maintenance_windows
       WHERE id = $1 AND tenant_id = $2
       FOR UPDATE
@@ -2868,7 +2870,8 @@ app.post('/api/devices/maintenance/windows/:id/approve', authenticateToken, requ
     }
     if (window.approval_status === 'approved') {
       await client.query('COMMIT');
-      return res.json({ id: window.id, approval_status: 'approved', approved_at: null, alreadyApproved: true,
+      return res.json({ id: window.id, approval_status: 'approved', approved_by: window.approved_by,
+        approved_at: window.approved_at, alreadyApproved: true,
         message: 'Already approved. No router commands have been dispatched.' });
     }
     if (new Date(window.starts_at) <= new Date() || new Date(window.ends_at) <= new Date()) {
