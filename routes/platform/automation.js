@@ -6,6 +6,7 @@
  * never reach this cross-tenant API.
  */
 const express = require('express');
+const { createRateLimiter } = require('../../lib/enrollment-service');
 const { makePlatformGuards } = require('./guards');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -22,8 +23,9 @@ function safeError(value) {
 function registerPlatformAutomationRoutes(router, { pool, auditService, guards }) {
   const { requireStaffSession, requirePerm } = guards;
   const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+  const readLimiter = createRateLimiter({ windowMs: 60000, max: 60, message: 'Too many automation-console requests — slow down' });
 
-  router.get('/automation/summary', requireStaffSession, requirePerm('jobs.view'), wrap(async (_req, res) => {
+  router.get('/automation/summary', readLimiter, requireStaffSession, requirePerm('jobs.view'), wrap(async (_req, res) => {
     const [totals, recentFailures, byJob] = await Promise.all([
       pool.query(`
         SELECT
@@ -60,7 +62,7 @@ function registerPlatformAutomationRoutes(router, { pool, auditService, guards }
     });
   }));
 
-  router.get('/automation/jobs', requireStaffSession, requirePerm('jobs.view'), wrap(async (req, res) => {
+  router.get('/automation/jobs', readLimiter, requireStaffSession, requirePerm('jobs.view'), wrap(async (req, res) => {
     const status = req.query.status ? String(req.query.status) : null;
     const jobKey = req.query.jobKey ? String(req.query.jobKey).trim() : null;
     const tenantId = req.query.tenantId ? String(req.query.tenantId).trim() : null;
@@ -113,7 +115,7 @@ function registerPlatformAutomationRoutes(router, { pool, auditService, guards }
     res.json({ jobs, nextCursor });
   }));
 
-  router.get('/automation/jobs/:id', requireStaffSession, requirePerm('jobs.view'), wrap(async (req, res) => {
+  router.get('/automation/jobs/:id', readLimiter, requireStaffSession, requirePerm('jobs.view'), wrap(async (req, res) => {
     if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: 'Invalid job run ID' });
     const result = await pool.query(`
       SELECT id, tenant_id, job_key, scope_key, status, attempt_count, max_attempts,
