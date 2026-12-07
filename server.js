@@ -2597,7 +2597,9 @@ app.post('/api/customers/:id/disconnect', authenticateToken, requireRole('admin'
     `, [customerId, session.device_id, session.session_id, success, success ? null : 'Failed to send', req.tenant.id]);
 
     // Mark session inactive
-    await pool.query('UPDATE sessions SET is_active = false, stop_time = NOW() WHERE session_id = $1 AND tenant_id = $2', [session.session_id, req.tenant.id]);
+    if (success) {
+      await pool.query('UPDATE sessions SET is_active = false, stop_time = NOW() WHERE session_id = $1 AND tenant_id = $2', [session.session_id, req.tenant.id]);
+    }
 
     res.json({ success, message: success ? 'Disconnect sent' : 'Disconnect failed' });
   } catch (err) {
