@@ -1503,7 +1503,7 @@ app.post('/api/vouchers/generate', authenticateToken, requireRole('admin', 'oper
 // List vouchers
 app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
   try {
-    const { status, batchId, planId } = req.query;
+    const { status, batchId, planId, search, dateFrom, dateTo } = req.query;
     let query = `
       SELECT v.*, p.name AS plan_name, p.speed_download_kbps, p.speed_upload_kbps,
              c.username AS redeemed_by_username
@@ -1514,9 +1514,28 @@ app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
     `;
     const params = [req.tenant.id];
     const conditions = [];
-    if (status) { conditions.push(`v.status = $${params.length + 1}`); params.push(status); }
+    if (status === 'expired') {
+      conditions.push(`(v.status = 'expired' OR (v.expires_at IS NOT NULL AND v.expires_at <= NOW()))`);
+    } else if (status === 'unused') {
+      conditions.push(`v.status = 'unused' AND (v.expires_at IS NULL OR v.expires_at > NOW())`);
+    } else if (status) {
+      conditions.push(`v.status = $${params.length + 1}`);
+      params.push(status);
+    }
     if (batchId) { conditions.push(`v.batch_id = $${params.length + 1}`); params.push(batchId); }
     if (planId) { conditions.push(`v.plan_id = $${params.length + 1}`); params.push(planId); }
+    if (search) {
+      conditions.push(`(v.code ILIKE $${params.length + 1} OR COALESCE(v.batch_id, '') ILIKE $${params.length + 1} OR COALESCE(c.username, '') ILIKE $${params.length + 1})`);
+      params.push(`%${String(search).trim().slice(0, 100)}%`);
+    }
+    if (dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(String(dateFrom))) {
+      conditions.push(`v.created_at >= $${params.length + 1}::date`);
+      params.push(dateFrom);
+    }
+    if (dateTo && /^\d{4}-\d{2}-\d{2}$/.test(String(dateTo))) {
+      conditions.push(`v.created_at < ($${params.length + 1}::date + INTERVAL '1 day')`);
+      params.push(dateTo);
+    }
     if (conditions.length > 0) query += ' AND ' + conditions.join(' AND ');
     query += ' ORDER BY v.created_at DESC';
     const result = await pool.query(query, params);
@@ -1524,6 +1543,110 @@ app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Failed to fetch vouchers' });
+  }
+});
+
+// Advanced voucher operations (tenant-scoped; never mutate redeemed vouchers).
+function voucherFilterParts(query, params) {
+  const clauses = [];
+  if (query.status === 'expired') {
+    clauses.push(`(v.status = 'expired' OR (v.expires_at IS NOT NULL AND v.expires_at <= NOW()))`);
+  } else if (query.status === 'unused') {
+    clauses.push(`v.status = 'unused' AND (v.expires_at IS NULL OR v.expires_at > NOW())`);
+  } else if (query.status) {
+    params.push(String(query.status));
+    clauses.push(`v.status = $${params.length}`);
+  }
+  if (query.batchId) { params.push(String(query.batchId)); clauses.push(`v.batch_id = $${params.length}`); }
+  if (query.planId) { params.push(String(query.planId)); clauses.push(`v.plan_id = $${params.length}`); }
+  if (query.search) {
+    params.push(`%${String(query.search).trim().slice(0, 100)}%`);
+    clauses.push(`(v.code ILIKE $${params.length} OR COALESCE(v.batch_id, '') ILIKE $${params.length} OR COALESCE(c.username, '') ILIKE $${params.length})`);
+  }
+  if (query.dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(String(query.dateFrom))) {
+    params.push(query.dateFrom);
+    clauses.push(`v.created_at >= $${params.length}::date`);
+  }
+  if (query.dateTo && /^\d{4}-\d{2}-\d{2}$/.test(String(query.dateTo))) {
+    params.push(query.dateTo);
+    clauses.push(`v.created_at < ($${params.length}::date + INTERVAL '1 day')`);
+  }
+  return clauses;
+}
+
+app.get('/api/vouchers/batches', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT batch_id, COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE status = 'unused' AND (expires_at IS NULL OR expires_at > NOW()))::int AS available,
+        COUNT(*) FILTER (WHERE status = 'redeemed')::int AS redeemed,
+        COUNT(*) FILTER (WHERE status = 'expired' OR (expires_at IS NOT NULL AND expires_at <= NOW()))::int AS expired,
+        COALESCE(SUM(amount_paid), 0)::numeric AS face_value,
+        MIN(created_at) AS created_at
+      FROM vouchers WHERE tenant_id = $1 AND batch_id IS NOT NULL
+      GROUP BY batch_id ORDER BY MIN(created_at) DESC
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch voucher batches' });
+  }
+});
+
+app.get('/api/vouchers/export.csv', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const params = [req.tenant.id];
+    const clauses = voucherFilterParts(req.query, params);
+    const result = await pool.query(`
+      SELECT v.code, v.batch_id, p.name AS plan_name, v.amount_paid, v.currency,
+        v.status, v.used_count, v.max_uses, v.expires_at, v.created_at,
+        c.username AS redeemed_by
+      FROM vouchers v
+      LEFT JOIN plans p ON p.id = v.plan_id
+      LEFT JOIN customers c ON c.id = v.redeemed_by
+      WHERE v.tenant_id = $1 ${clauses.length ? 'AND ' + clauses.join(' AND ') : ''}
+      ORDER BY v.created_at DESC LIMIT 10000
+    `, params);
+    const cell = (value) => {
+      let text = String(value == null ? '' : value);
+      // Prevent spreadsheet formula execution when CSVs are opened in office software.
+      if (/^[-=+@\t\r]/.test(text)) text = "'" + text;
+      return '"' + text.replace(/"/g, '""') + '"';
+    };
+    const rows = [['Code','Batch','Plan','Amount','Currency','Status','Used','Max uses','Expires at','Created at','Redeemed by'],
+      ...result.rows.map(v => [v.code,v.batch_id,v.plan_name,v.amount_paid,v.currency,v.status,v.used_count,v.max_uses,v.expires_at,v.created_at,v.redeemed_by])];
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="latencybill-vouchers.csv"');
+    res.send(rows.map(row => row.map(cell).join(',')).join('\r\n'));
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to export vouchers' });
+  }
+});
+
+app.post('/api/vouchers/bulk-action', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const { ids, action } = req.body || {};
+    if (!Array.isArray(ids) || ids.length < 1 || ids.length > 500 || ids.some(id => typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id))) {
+      return res.status(400).json({ error: 'Select between 1 and 500 vouchers' });
+    }
+    const transitions = {
+      activate: { from: ['disabled'], to: 'unused' },
+      disable: { from: ['unused'], to: 'disabled' },
+      expire: { from: ['unused', 'disabled'], to: 'expired' }
+    };
+    const transition = transitions[action];
+    if (!transition) return res.status(400).json({ error: 'Unsupported bulk action' });
+    const result = await pool.query(`
+      UPDATE vouchers SET status = $1
+      WHERE tenant_id = $2 AND id = ANY($3::uuid[]) AND status = ANY($4::varchar[])
+        AND ( $1 <> 'unused' OR expires_at IS NULL OR expires_at > NOW() )
+      RETURNING id, status
+    `, [transition.to, req.tenant.id, ids, transition.from]);
+    res.json({ action, requested: ids.length, updated: result.rowCount, skipped: ids.length - result.rowCount, vouchers: result.rows });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Bulk voucher operation failed' });
   }
 });
 

@@ -177,7 +177,21 @@ export const manualPayment = (data: any) => api.post('/api/payments/manual', dat
 export const mockWebhook = (data: any) => api.post('/api/webhooks/mock', data);
 
 // Vouchers
-export const listVouchers = (params?: { status?: string; batchId?: string; planId?: string }) =>
+export type VoucherFilters = {
+  status?: string; batchId?: string; planId?: string; search?: string;
+  dateFrom?: string; dateTo?: string;
+};
+export const listVoucherBatches = () => api.get<Array<{
+  batch_id: string; total: number; available: number; redeemed: number;
+  expired: number; face_value: number; created_at: string;
+}>>('/api/vouchers/batches');
+export const bulkVoucherAction = (ids: string[], action: 'activate' | 'disable' | 'expire') =>
+  api.post<{ action: string; requested: number; updated: number; skipped: number }>(
+    '/api/vouchers/bulk-action', { ids, action },
+  );
+export const exportVouchersCsv = (params?: VoucherFilters) =>
+  api.get('/api/vouchers/export.csv', { params, responseType: 'blob' });
+export const listVouchers = (params?: VoucherFilters) =>
   api.get<Voucher[]>('/api/vouchers', { params });
 export const generateVouchers = (data: any) => api.post('/api/vouchers/generate', data);
 export const redeemVoucher = (code: string) =>
