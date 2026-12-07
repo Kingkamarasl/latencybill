@@ -92,6 +92,26 @@ async function throwsCodeAsync(fn, code) {
   check('wireguard section has no add/remove paths',
     !svc.CONFIG_SECTIONS.wireguard.addPath && !svc.CONFIG_SECTIONS.wireguard.removePath);
 
+  // Hotspot captive-portal management is intentionally set-only and guarded.
+  check('hotspot server config reads RouterOS hotspot servers',
+    svc.CONFIG_SECTIONS.hotspotServers.list[0] === '/ip/hotspot/print');
+  check('hotspot server config allows only selected profile/interface/session attributes',
+    svc.CONFIG_SECTIONS.hotspotServers.setKeys.includes('profile') &&
+    svc.CONFIG_SECTIONS.hotspotServers.setKeys.includes('interface') &&
+    svc.CONFIG_SECTIONS.hotspotServers.setKeys.includes('disabled'));
+  check('hotspot server config cannot add or delete router services',
+    !svc.CONFIG_SECTIONS.hotspotServers.addPath && !svc.CONFIG_SECTIONS.hotspotServers.removePath);
+  check('hotspot profile exposes portal DNS, login and RADIUS controls',
+    svc.CONFIG_SECTIONS.hotspotProfiles.setKeys.includes('dns-name') &&
+    svc.CONFIG_SECTIONS.hotspotProfiles.setKeys.includes('login-by') &&
+    svc.CONFIG_SECTIONS.hotspotProfiles.setKeys.includes('use-radius') &&
+    svc.CONFIG_SECTIONS.hotspotProfiles.setKeys.includes('radius-accounting'));
+  check('hotspot profile cannot upload or delete portal files',
+    !svc.CONFIG_SECTIONS.hotspotProfiles.addPath && !svc.CONFIG_SECTIONS.hotspotProfiles.removePath);
+  check('hotspot server/profile mutations require safe-mode auto-revert',
+    svc.CONFIG_SECTIONS.hotspotServers.risky === true &&
+    svc.CONFIG_SECTIONS.hotspotProfiles.risky === true);
+
   // risky sections drive the safe-mode revert default
   check('addresses/firewall/wgPeers are risky (auto-revert)',
     svc.CONFIG_SECTIONS.addresses.risky === true &&
