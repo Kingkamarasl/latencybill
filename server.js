@@ -1218,8 +1218,8 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
       return res.status(400).json({ error: 'invoiceId, amount, method required' });
     }
     const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return res.status(400).json({ error: 'amount must be a positive number' });
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0 || Number(numericAmount.toFixed(2)) !== numericAmount) {
+      return res.status(400).json({ error: 'amount must be positive and contain no more than two decimal places' });
     }
 
     await client.query('BEGIN');
