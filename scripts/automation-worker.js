@@ -11,6 +11,7 @@ const {
   claimNextJob, renewLease, completeJob, failJob, validateJob
 } = require('../lib/automation/job-queue');
 const { tenantScopedEnvironment } = require('../lib/automation/tenant-scope');
+const { verifyRouterRecovery, markRouterRecoveryTimeout } = require('../lib/automation/router-recovery');
 
 const DATABASE_URL = process.env.DATABASE_URL;
 if (!DATABASE_URL) {
@@ -114,21 +115,34 @@ async function processJob(job) {
   heartbeat.unref();
 
   try {
-    if (job.job_key !== 'expiry_cron') throw new Error(`No registered handler for job type: ${job.job_key}`);
-    const result = await runExpiryCron(job, runId, () => lostLease);
+    validateJob(job.job_key, job.payload, job.tenant_id);
+    let result;
+    if (job.job_key === 'expiry_cron') {
+      result = await runExpiryCron(job, runId, () => lostLease);
+    } else if (job.job_key === 'router_recovery_check') {
+      if (lostLease()) throw new Error('Worker lease was lost before router recovery check');
+      result = await verifyRouterRecovery(pool, job);
+    } else {
+      throw new Error(`No registered handler for job type: ${job.job_key}`);
+    }
     if (!await completeJob(pool, job.id, job.lease_token)) {
       throw new Error('Job completed but its queue lease was no longer owned by this worker');
     }
     console.log(`Completed ${job.job_key} job ${job.id} attempt ${job.attempt_count}`);
     return result;
   } catch (err) {
-    const retryDelaySeconds = Math.min(1800, 30 * (2 ** Math.max(0, job.attempt_count - 1))) + Math.floor(Math.random() * 10);
+    const retryDelaySeconds = job.job_key === 'router_recovery_check'
+      ? 12 + Math.floor(Math.random() * 4)
+      : Math.min(1800, 30 * (2 ** Math.max(0, job.attempt_count - 1))) + Math.floor(Math.random() * 10);
     const failed = await failJob(pool, job.id, job.lease_token, err, { retryDelaySeconds });
     await pool.query(`
       UPDATE automation_job_runs
       SET status = 'failed', finished_at = NOW(), error_message = $2, updated_at = NOW()
       WHERE id = $1 AND status = 'running'
     `, [runId, String(err.message || err).slice(0, 2000)]);
+    if (failed && failed.status === 'dead' && job.job_key === 'router_recovery_check') {
+      await markRouterRecoveryTimeout(pool, job, err);
+    }
     if (!failed) console.error(`Could not finalize queue job ${job.id}; lease may have expired`);
     else console.error(`Job ${job.id} ${failed.status}; attempt ${failed.attempt_count}/${failed.max_attempts}; next eligible ${failed.available_at}`);
     throw err;

@@ -16,6 +16,7 @@ const Dashboard = lazy(() => import('@/pages/Dashboard'));
 const Customers = lazy(() => import('@/pages/Customers'));
 const Plans = lazy(() => import('@/pages/Plans'));
 const Devices = lazy(() => import('@/pages/Devices'));
+const RouterMaintenance = lazy(() => import('@/pages/RouterMaintenance'));
 const DeviceDetail = lazy(() => import('@/pages/DeviceDetail'));
 const Adoption = lazy(() => import('@/pages/Adoption'));
 const Sessions = lazy(() => import('@/pages/Sessions'));
@@ -51,6 +52,7 @@ export default function App() {
             <Route path="customers" element={<Customers />} />
             <Route path="plans" element={<Plans />} />
             <Route path="devices" element={<Devices />} />
+            <Route path="network/maintenance" element={<RouterMaintenance />} />
             <Route path="devices/:id" element={<DeviceDetail />} />
             <Route path="adoption" element={<Adoption />} />
             <Route path="sessions" element={<Sessions />} />

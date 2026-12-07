@@ -45,6 +45,7 @@ const { generateInvoiceBuffer } = require('./lib/pdf-invoice');
 const { TenantContext } = require('./lib/tenant-middleware');
 const WalletService = require('./lib/wallet-service');
 const { tenantScopedEnvironment } = require('./lib/automation/tenant-scope');
+const { enqueueJob } = require('./lib/automation/job-queue');
 const SupportService = require('./lib/support-service');
 const FeatureFlags = require('./lib/feature-flags');
 const { EnrollmentService, generateRouterSecret, generateApiPassword, createRateLimiter } = require('./lib/enrollment-service');
@@ -2760,33 +2761,310 @@ app.get('/api/devices/:id/discovery', authenticateToken, requireStaff, nasFlag, 
   }
 });
 
+// --- Plan-only maintenance windows ------------------------------------------
+const { validateMaintenancePlan } = require('./lib/router-maintenance');
+
+app.get('/api/devices/maintenance/windows', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT w.id, w.title, w.notes, w.starts_at, w.ends_at, w.timezone, w.status,
+        w.created_at, w.updated_at,
+        COALESCE(json_agg(json_build_object(
+          'id', t.id, 'deviceId', t.device_id, 'deviceName', d.name,
+          'ipAddress', d.ip_address, 'taskType', t.task_type
+        ) ORDER BY d.name, t.task_type) FILTER (WHERE t.id IS NOT NULL), '[]'::json) AS tasks
+      FROM router_maintenance_windows w
+      LEFT JOIN router_maintenance_tasks t ON t.window_id = w.id AND t.tenant_id = w.tenant_id
+      LEFT JOIN mikrotik_devices d ON d.id = t.device_id AND d.tenant_id = t.tenant_id
+      WHERE w.tenant_id = $1
+      GROUP BY w.id
+      ORDER BY w.starts_at DESC
+      LIMIT 100
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('List maintenance windows failed:', err);
+    res.status(500).json({ error: 'Failed to list maintenance windows' });
+  }
+});
+
+app.post('/api/devices/maintenance/windows', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  const validation = validateMaintenancePlan(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  const {
+    title: cleanTitle, notes: cleanNotes, startsAt: start, endsAt: end,
+    timezone: zone, tasks: normalizedTasks, deviceIds
+  } = validation;
+  let client = null;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    // Serialize plan creation while checking overlaps to prevent concurrent
+    // requests from scheduling the same router into overlapping windows.
+    await client.query('LOCK TABLE router_maintenance_tasks IN SHARE ROW EXCLUSIVE MODE');
+    const owned = await client.query(
+      'SELECT id FROM mikrotik_devices WHERE tenant_id = $1 AND id = ANY($2::uuid[])',
+      [req.tenant.id, deviceIds]
+    );
+    if (owned.rows.length !== deviceIds.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'One or more selected routers were not found in this tenant' });
+    }
+    const overlap = await client.query(`
+      SELECT w.id, w.title
+      FROM router_maintenance_tasks t
+      JOIN router_maintenance_windows w ON w.id = t.window_id AND w.tenant_id = t.tenant_id
+      WHERE t.tenant_id = $1 AND t.device_id = ANY($2::uuid[])
+        AND w.status = 'planned' AND w.starts_at < $4 AND w.ends_at > $3
+      LIMIT 1
+    `, [req.tenant.id, deviceIds, start.toISOString(), end.toISOString()]);
+    if (overlap.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: `A selected router already has an overlapping maintenance window: ${overlap.rows[0].title}` });
+    }
+    const inserted = await client.query(`
+      INSERT INTO router_maintenance_windows
+        (tenant_id, title, notes, starts_at, ends_at, timezone, created_by)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      RETURNING id, title, notes, starts_at, ends_at, timezone, status, created_at
+    `, [req.tenant.id, cleanTitle, cleanNotes,
+      start.toISOString(), end.toISOString(), zone, req.user.id || null]);
+    const window = inserted.rows[0];
+    for (const task of normalizedTasks) {
+      await client.query(`
+        INSERT INTO router_maintenance_tasks (window_id, tenant_id, device_id, task_type)
+        VALUES ($1, $2, $3, $4)
+      `, [window.id, req.tenant.id, task.deviceId, task.taskType]);
+    }
+    await client.query('COMMIT');
+    res.status(201).json({ ...window, tasks: normalizedTasks });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Create maintenance window failed:', err);
+    res.status(500).json({ error: 'Failed to create maintenance window' });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+app.post('/api/devices/maintenance/windows/:id/cancel', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      UPDATE router_maintenance_windows
+      SET status = 'cancelled', updated_at = NOW()
+      WHERE id = $1 AND tenant_id = $2 AND status = 'planned'
+      RETURNING id, status, updated_at
+    `, [req.params.id, req.tenant.id]);
+    if (!result.rows.length) return res.status(404).json({ error: 'Planned maintenance window not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error('Cancel maintenance window failed:', err);
+    res.status(500).json({ error: 'Failed to cancel maintenance window' });
+  }
+});
+
+// --- Read-only fleet firmware inventory -------------------------------------
+app.get('/api/devices/maintenance/inventory', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const [countResult, deviceResult] = await Promise.all([
+      pool.query('SELECT COUNT(*)::int AS total FROM mikrotik_devices WHERE tenant_id = $1', [req.tenant.id]),
+      pool.query(`
+        SELECT id, name, ip_address, model, wg_enabled, wg_tunnel_ip,
+          api_enabled, api_port, api_username, api_password
+        FROM mikrotik_devices
+        WHERE tenant_id = $1
+        ORDER BY name ASC
+        LIMIT 200
+      `, [req.tenant.id])
+    ]);
+    const devices = deviceResult.rows;
+    const inventory = new Array(devices.length);
+    let cursor = 0;
+    const worker = async () => {
+      while (true) {
+        const index = cursor++;
+        if (index >= devices.length) return;
+        const device = devices[index];
+        try {
+          const firmware = await routerosService.runAction(device, 'checkUpgrade');
+          inventory[index] = {
+            deviceId: device.id,
+            name: device.name,
+            ipAddress: device.ip_address,
+            model: device.model || null,
+            wireguard: Boolean(device.wg_enabled),
+            tunnelIp: device.wg_tunnel_ip || null,
+            reachable: true,
+            ...firmware
+          };
+        } catch (err) {
+          inventory[index] = {
+            deviceId: device.id,
+            name: device.name,
+            ipAddress: device.ip_address,
+            model: device.model || null,
+            wireguard: Boolean(device.wg_enabled),
+            tunnelIp: device.wg_tunnel_ip || null,
+            reachable: false,
+            status: 'unreachable',
+            installedVersion: null,
+            latestVersion: null,
+            channel: null,
+            updateAvailable: null,
+            checkedAt: new Date().toISOString(),
+            error: String(err.message || 'Firmware check failed').slice(0, 300)
+          };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, devices.length) }, () => worker()));
+    res.json({
+      checkedAt: new Date().toISOString(),
+      total: countResult.rows[0].total,
+      scanned: inventory.length,
+      truncated: countResult.rows[0].total > inventory.length,
+      devices: inventory
+    });
+  } catch (err) {
+    console.error('Router maintenance inventory failed:', err);
+    res.status(500).json({ error: 'Failed to build router maintenance inventory' });
+  }
+});
+
 // --- Actions -----------------------------------------------------------------
 
 app.post('/api/devices/:id/actions', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  let operationId = null;
   try {
     const device = await getOwnedDevice(req.params.id, req.tenant.id);
     if (!device) return res.status(404).json({ error: 'Device not found' });
 
     const { action, params } = req.body || {};
+    const actionParams = params && typeof params === 'object' ? params : {};
+    const auditedActions = new Set(['reboot', 'installUpgrade', 'rename', 'portSet', 'capsmanConfigSet', 'kickClient']);
+    const allowedParamKeys = {
+      rename: ['name'], portSet: ['port', 'disabled'],
+      capsmanConfigSet: ['id', 'ssid', 'channel', 'country', 'txPower'],
+      kickClient: ['mac']
+    };
+    const safeParams = {};
+    for (const key of (allowedParamKeys[action] || [])) {
+      const value = actionParams[key];
+      if (['string', 'number', 'boolean'].includes(typeof value)) safeParams[key] = String(value).slice(0, 160);
+    }
 
-    // Firmware install is irreversible on the router — snapshot first
-    if (action === 'installUpgrade' && params && params.confirm === true) {
+    if (auditedActions.has(action)) {
+      const inserted = await pool.query(`
+        INSERT INTO router_operations (tenant_id, device_id, actor_id, actor_name, action, parameters)
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb) RETURNING id
+      `, [req.tenant.id, device.id, req.user.id || null,
+        req.user.username || req.user.email || null, action, JSON.stringify(safeParams)]);
+      operationId = inserted.rows[0].id;
+      await pool.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, 'requested', '{}'::jsonb)
+      `, [operationId, req.tenant.id]);
+    }
+
+    // Firmware install is irreversible on the router — snapshot first.
+    if (action === 'installUpgrade' && actionParams.confirm === true) {
       try {
         await saveSnapshot(device, { label: 'pre-upgrade', source: 'pre-change', createdBy: req.user.id, tenantId: req.tenant.id });
       } catch (snapErr) {
-        return res.status(409).json({ error: 'Pre-upgrade snapshot failed, upgrade refused: ' + snapErr.message });
+        if (operationId) {
+          await pool.query(`UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1 WHERE id = $2 AND tenant_id = $3`,
+            ['Pre-upgrade snapshot failed: ' + snapErr.message, operationId, req.tenant.id]);
+          await pool.query(`INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details) VALUES ($1, $2, 'failed', $3::jsonb)`,
+            [operationId, req.tenant.id, JSON.stringify({ reason: 'pre-upgrade snapshot failed' })]);
+        }
+        return res.status(409).json({ error: 'Pre-upgrade snapshot failed, upgrade refused: ' + snapErr.message, operationId });
       }
     }
 
-    const result = await routerosService.runAction(device, action, params || {});
+    let result;
+    try {
+      result = await routerosService.runAction(device, action, actionParams);
+      if (action === 'rename' && result.ok) {
+        await pool.query('UPDATE mikrotik_devices SET name = $1, updated_at = NOW() WHERE id = $2', [result.name, device.id]);
+      }
+    } catch (actionErr) {
+      if (operationId) {
+        await pool.query(`UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1 WHERE id = $2 AND tenant_id = $3`,
+          [String(actionErr.message || 'Router action failed').slice(0, 1000), operationId, req.tenant.id]);
+        await pool.query(`INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details) VALUES ($1, $2, 'failed', $3::jsonb)`,
+          [operationId, req.tenant.id, JSON.stringify({ error: String(actionErr.message || 'Router action failed').slice(0, 500) })]);
+      }
+      throw actionErr;
+    }
 
-    if (action === 'rename' && result.ok) {
-      await pool.query('UPDATE mikrotik_devices SET name = $1, updated_at = NOW() WHERE id = $2', [result.name, device.id]);
+    if (operationId) {
+      const dispatched = ['reboot', 'installUpgrade'].includes(action) && result.sent === true;
+      const status = dispatched ? 'dispatched' : 'succeeded';
+      const summary = { sent: result.sent === true, ok: result.ok === true, note: result.note || null };
+      let operationTrackingWarning = null;
+      let client = null;
+      try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        await client.query(`
+          UPDATE router_operations
+          SET status = $1, dispatched_at = CASE WHEN $1 = 'dispatched' THEN NOW() ELSE dispatched_at END,
+              completed_at = CASE WHEN $1 = 'succeeded' THEN NOW() ELSE completed_at END,
+              result_summary = $2::jsonb
+          WHERE id = $3 AND tenant_id = $4
+        `, [status, JSON.stringify(summary), operationId, req.tenant.id]);
+        await client.query(`
+          INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+          VALUES ($1, $2, $3, $4::jsonb)
+        `, [operationId, req.tenant.id, status, JSON.stringify(summary)]);
+        if (dispatched) {
+          await enqueueJob(client, {
+            jobKey: 'router_recovery_check',
+            tenantId: req.tenant.id,
+            payload: { action, deviceId: device.id, operationId },
+            idempotencyKey: `router-recovery:${operationId}`,
+            availableAt: new Date(Date.now() + 10000),
+            maxAttempts: 10
+          });
+        }
+        await client.query('COMMIT');
+      } catch (trackingErr) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        // The router command may already have run. Preserve that fact and
+        // never turn it into an apparent action failure that invites a retry.
+        console.error('Router operation tracking update failed:', trackingErr);
+        operationTrackingWarning = 'Router action was sent, but durable recovery verification could not be scheduled. Check live system health and operation history; do not repeat the command.';
+        try {
+          await pool.query(`
+            UPDATE router_operations
+            SET status = 'dispatched', dispatched_at = COALESCE(dispatched_at, NOW()),
+                result_summary = $1::jsonb,
+                verification_message = $2
+            WHERE id = $3 AND tenant_id = $4 AND status IN ('requested', 'dispatched')
+          `, [JSON.stringify(summary), operationTrackingWarning, operationId, req.tenant.id]);
+          await pool.query(`
+            INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+            VALUES ($1, $2, 'verification_enqueue_failed', $3::jsonb)
+          `, [operationId, req.tenant.id, JSON.stringify({ message: operationTrackingWarning })]);
+        } catch (fallbackErr) {
+          console.error('Router operation fallback audit failed:', fallbackErr);
+        }
+      } finally {
+        if (client) client.release();
+      }
+      return res.json({ ...result, operationId, ...(operationTrackingWarning ? { operationTrackingWarning } : {}) });
     }
 
     res.json(result);
   } catch (err) {
-    res.status(routerErrorStatus(err)).json({ error: err.message });
+    if (operationId) {
+      try {
+        await pool.query(`UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1
+          WHERE id = $2 AND tenant_id = $3 AND status = 'requested'`,
+        [String(err.message || 'Router action failed').slice(0, 1000), operationId, req.tenant.id]);
+      } catch (auditErr) { console.error('Failed to finalize router operation audit:', auditErr); }
+    }
+    res.status(routerErrorStatus(err)).json({ error: err.message, operationId });
   }
 });
 
@@ -2804,13 +3082,62 @@ app.get('/api/devices/:id/config/:section', authenticateToken, requireStaff, nas
 });
 
 app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  let operationId = null;
   try {
     const device = await getOwnedDevice(req.params.id, req.tenant.id);
     if (!device) return res.status(404).json({ error: 'Device not found' });
 
-    const { op, id, attrs, autoRevertMinutes } = req.body || {};
-    const sectionDef = routerosService.CONFIG_SECTIONS[req.params.section];
-    if (!sectionDef) return res.status(400).json({ error: `Unknown config section '${req.params.section}'` });
+    const { op, id, attrs = {}, autoRevertMinutes } = req.body || {};
+    const section = req.params.section;
+    const sectionDef = routerosService.CONFIG_SECTIONS[section];
+    if (!sectionDef) return res.status(400).json({ error: `Unknown config section '${section}'` });
+    if (!['add', 'set', 'remove'].includes(op)) return res.status(400).json({ error: 'Invalid configuration operation' });
+    if (!attrs || typeof attrs !== 'object' || Array.isArray(attrs)) return res.status(400).json({ error: 'Configuration attributes must be an object' });
+    if (op === 'remove' && !sectionDef.removePath) return res.status(400).json({ error: 'remove is not allowed on this configuration section' });
+    if (op === 'add' && !sectionDef.addPath) return res.status(400).json({ error: 'add is not allowed on this configuration section' });
+    if (op === 'set' && !sectionDef.setPath) return res.status(400).json({ error: 'set is not allowed on this configuration section' });
+    if (op === 'remove' && Object.keys(attrs).length) return res.status(400).json({ error: 'remove does not accept configuration attributes' });
+    if (autoRevertMinutes !== undefined && (!Number.isFinite(Number(autoRevertMinutes)) || Number(autoRevertMinutes) < 0 || Number(autoRevertMinutes) > 120)) {
+      return res.status(400).json({ error: 'autoRevertMinutes must be between 0 and 120' });
+    }
+
+    // Validate and persist only the same allowlisted scalar attributes the
+    // RouterOS service will send. No credentials/private keys enter the audit.
+    const allowedKeys = op === 'add' ? (sectionDef.addKeys || []) : (op === 'set' ? (sectionDef.setKeys || []) : []);
+    const safeParameters = { section, op };
+    for (const [key, value] of Object.entries(attrs)) {
+      if (!allowedKeys.includes(key)) return res.status(400).json({ error: `Attribute '${key}' is not allowed on this section` });
+      if (!['string', 'number', 'boolean'].includes(typeof value)) return res.status(400).json({ error: `Attribute '${key}' must be a scalar value` });
+      if (key !== 'comment') safeParameters[`attr_${key}`] = String(value).slice(0, 500);
+    }
+    if (['set', 'remove'].includes(op) && (!id || !/^\*[0-9A-Fa-f]+$/.test(String(id)))) {
+      return res.status(400).json({ error: 'Valid RouterOS item id is required for set/remove' });
+    }
+    if (['set', 'remove'].includes(op)) safeParameters.itemId = String(id).slice(0, 100);
+    // Reuse the service's validation for allowlisted keys, control characters and length limits.
+    routerosService.buildAttrWords(sectionDef, op === 'remove' ? 'set' : op, op === 'remove' ? {} : attrs);
+
+    const auditClient = await pool.connect();
+    try {
+      await auditClient.query('BEGIN');
+      const inserted = await auditClient.query(`
+        INSERT INTO router_operations (tenant_id, device_id, actor_id, actor_name, action, parameters)
+        VALUES ($1, $2, $3, $4, 'configMutation', $5::jsonb)
+        RETURNING id
+      `, [req.tenant.id, device.id, req.user.id || null,
+        req.user.username || req.user.email || null, JSON.stringify(safeParameters)]);
+      operationId = inserted.rows[0].id;
+      await auditClient.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, 'requested', $3::jsonb)
+      `, [operationId, req.tenant.id, JSON.stringify({ section, op })]);
+      await auditClient.query('COMMIT');
+    } catch (auditErr) {
+      try { await auditClient.query('ROLLBACK'); } catch (_) {}
+      throw auditErr;
+    } finally {
+      auditClient.release();
+    }
 
     // Safe-mode style protection: risky sections get a pre-change snapshot and
     // an auto-revert deadline unless the caller explicitly opts out (0).
@@ -2824,38 +3151,110 @@ app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('adm
     if (wantsRevert) {
       try {
         preChangeBackup = await saveSnapshot(device, {
-          label: `pre-change:${req.params.section}:${op}`,
+          label: `pre-change:${section}:${op}`,
           source: 'pre-change', createdBy: req.user.id, tenantId: req.tenant.id
         });
       } catch (snapErr) {
-        return res.status(409).json({ error: 'Pre-change snapshot failed, change refused (safe mode): ' + snapErr.message });
+        await pool.query(`
+          UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1
+          WHERE id = $2 AND tenant_id = $3 AND status = 'requested'
+        `, [(`Pre-change snapshot failed; configuration change was refused: ${snapErr.message}`).slice(0, 1000), operationId, req.tenant.id]);
+        await pool.query(`
+          INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+          VALUES ($1, $2, 'failed', $3::jsonb)
+        `, [operationId, req.tenant.id, JSON.stringify({ reason: 'pre-change snapshot failed' })]);
+        return res.status(409).json({ error: 'Pre-change snapshot failed, change refused (safe mode): ' + snapErr.message, operationId });
       }
     }
 
     let result;
     try {
-      result = await routerosService.mutateConfigSection(device, req.params.section, { op, id, attrs });
+      result = await routerosService.mutateConfigSection(device, section, { op, id, attrs });
     } catch (err) {
-      // The change failed — don't leave a pointless revert job armed
       if (preChangeBackup) {
         await pool.query('DELETE FROM config_revert_jobs WHERE backup_id = $1 AND status = $2', [preChangeBackup.meta.id, 'pending']);
       }
+      await pool.query(`
+        UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1
+        WHERE id = $2 AND tenant_id = $3 AND status = 'requested'
+      `, [String(err.message || 'Router configuration change failed').slice(0, 1000), operationId, req.tenant.id]);
+      await pool.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, 'failed', $3::jsonb)
+      `, [operationId, req.tenant.id, JSON.stringify({ error: String(err.message || 'Router configuration change failed').slice(0, 500) })]);
       throw err;
     }
 
+    let rollbackScheduleWarning = null;
     if (preChangeBackup) {
-      revertJob = await createRevertJob({
-        tenantId: req.tenant.id, deviceId: device.id, backupId: preChangeBackup.meta.id,
-        reason: `${req.params.section}/${op} change`, minutes: revertMinutes, createdBy: req.user.id
-      });
+      try {
+        revertJob = await createRevertJob({
+          tenantId: req.tenant.id, deviceId: device.id, backupId: preChangeBackup.meta.id,
+          reason: `${section}/${op} change`, minutes: revertMinutes, createdBy: req.user.id
+        });
+      } catch (revertErr) {
+        // The router mutation succeeded. Report it as such and surface the
+        // rollback scheduling failure instead of implying the mutation failed.
+        rollbackScheduleWarning = String(revertErr.message || 'Could not schedule automatic rollback').slice(0, 500);
+      }
     }
 
-    res.json({ ...result, revertJob });
+    const summary = {
+      ok: true, section, op,
+      preChangeBackupId: preChangeBackup ? preChangeBackup.meta.id : null,
+      revertJobId: revertJob ? revertJob.id : null,
+      rollbackScheduleWarning
+    };
+    let finalizeClient = null;
+    try {
+      finalizeClient = await pool.connect();
+      await finalizeClient.query('BEGIN');
+      await finalizeClient.query(`
+        UPDATE router_operations SET status = 'succeeded', completed_at = NOW(), result_summary = $1::jsonb,
+          verification_message = $2
+        WHERE id = $3 AND tenant_id = $4 AND status = 'requested'
+      `, [JSON.stringify(summary), rollbackScheduleWarning, operationId, req.tenant.id]);
+      await finalizeClient.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, 'succeeded', $3::jsonb)
+      `, [operationId, req.tenant.id, JSON.stringify(summary)]);
+      await finalizeClient.query('COMMIT');
+    } catch (auditErr) {
+      if (finalizeClient) { try { await finalizeClient.query('ROLLBACK'); } catch (_) {} }
+      console.error('Configuration mutation succeeded but audit finalization failed:', auditErr);
+      rollbackScheduleWarning = rollbackScheduleWarning || 'Configuration changed, but the final audit status could not be saved. Refresh operation history before retrying.';
+      // Retry the status write independently. Never return an apparent router
+      // mutation failure after the RouterOS command has already succeeded.
+      try {
+        await pool.query(`
+          UPDATE router_operations SET status = 'succeeded', completed_at = NOW(),
+            result_summary = $1::jsonb, verification_message = $2
+          WHERE id = $3 AND tenant_id = $4 AND status = 'requested'
+        `, [JSON.stringify({ ...summary, auditWarning: rollbackScheduleWarning }), rollbackScheduleWarning, operationId, req.tenant.id]);
+        await pool.query(`
+          INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+          VALUES ($1, $2, 'succeeded', $3::jsonb)
+        `, [operationId, req.tenant.id, JSON.stringify({ ...summary, auditWarning: rollbackScheduleWarning })]);
+      } catch (fallbackErr) {
+        console.error('Configuration operation fallback audit failed:', fallbackErr);
+      }
+    } finally {
+      if (finalizeClient) finalizeClient.release();
+    }
+
+    res.json({ ...result, revertJob, operationId, ...(rollbackScheduleWarning ? { operationWarning: rollbackScheduleWarning } : {}) });
   } catch (err) {
-    res.status(routerErrorStatus(err)).json({ error: err.message });
+    if (operationId) {
+      try {
+        await pool.query(`
+          UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1
+          WHERE id = $2 AND tenant_id = $3 AND status = 'requested'
+        `, [String(err.message || 'Configuration operation failed').slice(0, 1000), operationId, req.tenant.id]);
+      } catch (auditErr) { console.error('Failed to finalize configuration operation audit:', auditErr); }
+    }
+    res.status(routerErrorStatus(err)).json({ error: err.message, operationId });
   }
 });
-
 // --- Config backups, diff, restore --------------------------------------------
 
 app.get('/api/devices/:id/backups', authenticateToken, requireStaff, nasFlag, async (req, res) => {

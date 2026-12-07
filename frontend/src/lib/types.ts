@@ -204,6 +204,23 @@ export interface RevertJob {
   note?: string;
 }
 
+export interface RouterOperation {
+  id: string;
+  actor_name?: string | null;
+  action: string;
+  parameters: Record<string, string>;
+  status: 'requested' | 'dispatched' | 'succeeded' | 'failed' | 'verified' | 'verification_timeout';
+  result_summary?: Record<string, unknown>;
+  error_message?: string | null;
+  requested_at: string;
+  dispatched_at?: string | null;
+  completed_at?: string | null;
+  verification_attempts?: number | null;
+  verified_version?: string | null;
+  verified_uptime?: string | null;
+  verification_message?: string | null;
+}
+
 export interface TerminalSession {
   id: string;
   started_by_name?: string | null;
@@ -352,4 +369,65 @@ export interface Reseller {
   commission_rate: number;
   status: string;
   created_at: string;
+}
+
+export interface RouterFirmwareInventoryItem {
+  deviceId: string;
+  name: string;
+  ipAddress: string;
+  model?: string | null;
+  wireguard: boolean;
+  tunnelIp?: string | null;
+  reachable: boolean;
+  status: string;
+  installedVersion?: string | null;
+  latestVersion?: string | null;
+  channel?: string | null;
+  architecture?: string | null;
+  boardName?: string | null;
+  routerboardCurrentFirmware?: string | null;
+  routerboardUpgradeFirmware?: string | null;
+  routerboardFirmwareUpdateAvailable?: boolean | null;
+  updateAvailable?: boolean | null;
+  message?: string | null;
+  error?: string | null;
+  checkedAt: string;
+  partial?: boolean;
+  errors?: string[];
+}
+
+export interface RouterFirmwareInventory {
+  checkedAt: string;
+  total: number;
+  scanned: number;
+  truncated: boolean;
+  devices: RouterFirmwareInventoryItem[];
+}
+
+export type RouterMaintenanceTaskType =
+  | 'firmware_review'
+  | 'routeros_upgrade'
+  | 'routerboard_upgrade'
+  | 'reboot'
+  | 'config_backup';
+
+export interface RouterMaintenanceTask {
+  id?: string;
+  deviceId: string;
+  deviceName?: string | null;
+  ipAddress?: string | null;
+  taskType: RouterMaintenanceTaskType;
+}
+
+export interface RouterMaintenanceWindow {
+  id: string;
+  title: string;
+  notes?: string | null;
+  starts_at: string;
+  ends_at: string;
+  timezone: string;
+  status: 'planned' | 'cancelled';
+  created_at: string;
+  updated_at?: string;
+  tasks: RouterMaintenanceTask[];
 }
