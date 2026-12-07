@@ -370,3 +370,31 @@ export interface Reseller {
   status: string;
   created_at: string;
 }
+
+export interface RouterFirmwareInventoryItem {
+  deviceId: string;
+  name: string;
+  ipAddress: string;
+  model?: string | null;
+  wireguard: boolean;
+  tunnelIp?: string | null;
+  reachable: boolean;
+  status: string;
+  installedVersion?: string | null;
+  latestVersion?: string | null;
+  channel?: string | null;
+  updateAvailable?: boolean | null;
+  message?: string | null;
+  error?: string | null;
+  checkedAt: string;
+  partial?: boolean;
+  errors?: string[];
+}
+
+export interface RouterFirmwareInventory {
+  checkedAt: string;
+  total: number;
+  scanned: number;
+  truncated: boolean;
+  devices: RouterFirmwareInventoryItem[];
+}
