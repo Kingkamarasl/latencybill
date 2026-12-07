@@ -1135,14 +1135,29 @@ app.post('/api/payments/create', authenticateToken, requireRole('admin', 'operat
     // to the same provider checkout rather than creating multiple charges.
     const amountUnits = activeGateway.toSmallestUnit(outstanding, invoiceCurrency);
     const idempotencyKey = `inv_${invoiceId}_${invoiceCurrency}_${amountUnits}`;
+    const fallbackOrigin = new URL(BASE_URL).origin;
+    const allowedReturnOrigins = new Set([fallbackOrigin]);
+    for (const origin of ALLOWED_ORIGINS) {
+      try { allowedReturnOrigins.add(new URL(origin).origin); } catch (_) { /* invalid CORS entry is not a payment return origin */ }
+    }
+    const safeReturnBase = (candidate) => {
+      if (!candidate) return fallbackOrigin;
+      let parsed;
+      try { parsed = new URL(candidate, fallbackOrigin); }
+      catch (_) { throw new Error('Invalid checkout return URL'); }
+      if (!allowedReturnOrigins.has(parsed.origin)) {
+        throw new Error('Checkout return URL origin is not allowlisted');
+      }
+      return parsed.origin;
+    };
     const payment = await activeGateway.createPayment({
       amount: outstanding,
       customerId: invoice.customer_id,
       invoiceId,
       idempotencyKey,
       metadata: {
-        successUrl,
-        cancelUrl,
+        successUrl: safeReturnBase(successUrl),
+        cancelUrl: safeReturnBase(cancelUrl),
         description: description || `Payment for invoice ${invoiceId}`
       }
     });
