@@ -92,7 +92,7 @@ async function autoRenew(now) {
     params.push(TENANT_ID);
   }
   const candidates = await pool.query(`
-    SELECT c.id, c.tenant_id, c.username, c.credit_balance,
+    SELECT c.id, c.tenant_id, c.username, c.credit_balance, c.expiry_date,
            p.id AS plan_id, p.name AS plan_name, p.price, p.currency, p.billing_cycle
     FROM customers c
     JOIN plans p ON c.plan_id = p.id
@@ -334,7 +334,7 @@ async function run() {
     const summary = {
       staleSessionsClosed: await sweepStaleSessions(now),
       walletRenewals: await autoRenew(now),
-      expiryWarningsSent: await sendExpiryWarnings(now),
+      expiryWarnings: await sendExpiryWarnings(now),
       customersSuspended: await suspendExpired(now),
       invoicesMarkedOverdue: await markOverdue(now)
     };
