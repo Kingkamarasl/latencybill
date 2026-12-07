@@ -1610,7 +1610,7 @@ app.get('/api/vouchers/export.csv', authenticateToken, requireStaff, async (req,
     const cell = (value) => {
       let text = String(value == null ? '' : value);
       // Prevent spreadsheet formula execution when CSVs are opened in office software.
-      if (/^[=+\\-@\\t\\r]/.test(text)) text = "'" + text;
+      if (/^[-=+@\t\r]/.test(text)) text = "'" + text;
       return '"' + text.replace(/"/g, '""') + '"';
     };
     const rows = [['Code','Batch','Plan','Amount','Currency','Status','Used','Max uses','Expires at','Created at','Redeemed by'],
