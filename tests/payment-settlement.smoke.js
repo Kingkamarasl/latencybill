@@ -25,10 +25,10 @@ function makePool(options = {}) {
         sumCount++;
         return { rows: [{ paid: sumCount === 1 ? (options.paidBefore || 0) : (options.paidAfter === undefined ? 50 : options.paidAfter) }] };
       }
+      if (options.failOnUpdate && sql.includes('UPDATE payments')) throw new Error('simulated database failure');
       if (sql.includes("UPDATE payments SET status = 'completed'")) { state.paymentCompleted = true; return { rows: [] }; }
       if (sql.includes("UPDATE invoices SET status = 'paid'")) { state.invoicePaid = true; return { rows: [] }; }
       if (sql.includes("UPDATE customers SET status = 'active'")) { state.customerActivated = true; return { rows: [] }; }
-      if (options.failOnUpdate && sql.includes('UPDATE payments')) throw new Error('simulated database failure');
       return { rows: [] };
     },
     release() { state.released = true; }
@@ -53,7 +53,7 @@ const base = {
     assert.equal(pool.state.released, true);
   }
   {
-    const pool = makePool({ invoice: { ...makePool().state.invoice, amount: '100.00' }, paidAfter: 50 });
+    const pool = makePool({ invoice: { id: 'invoice-1', customer_id: 'customer-1', tenant_id: 'tenant-1', amount: '100.00', currency: 'USD', status: 'unpaid' }, paidAfter: 50 });
     const result = await completeWebhookPayment(pool, base);
     assert.deepEqual(result, { ok: true, duplicate: false, invoicePaid: false });
     assert.equal(pool.state.paymentCompleted, true);
@@ -80,7 +80,7 @@ const base = {
     assert.match(result.reason, /exceeds the balance/);
   }
   {
-    const pool = makePool({ pending: { ...makePool().state.pending, status: 'completed' } });
+    const pool = makePool({ pending: { id: 'payment-1', invoice_id: 'invoice-1', customer_id: 'customer-1', tenant_id: 'tenant-1', amount: '50.00', currency: 'USD', provider: 'stripe', intent_id: 'cs_123', status: 'completed' } });
     const result = await completeWebhookPayment(pool, base);
     assert.deepEqual(result, { ok: true, duplicate: true, invoicePaid: false });
     assert.equal(pool.state.paymentCompleted, false);
