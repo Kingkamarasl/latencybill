@@ -2935,7 +2935,6 @@ app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('adm
     // RouterOS service will send. No credentials/private keys enter the audit.
     const allowedKeys = op === 'add' ? (sectionDef.addKeys || []) : (op === 'set' ? (sectionDef.setKeys || []) : []);
     const safeParameters = { section, op };
-    if (id !== undefined && id !== null) safeParameters.itemId = String(id).slice(0, 100);
     for (const [key, value] of Object.entries(attrs)) {
       if (!allowedKeys.includes(key)) return res.status(400).json({ error: `Attribute '${key}' is not allowed on this section` });
       if (!['string', 'number', 'boolean'].includes(typeof value)) return res.status(400).json({ error: `Attribute '${key}' must be a scalar value` });
