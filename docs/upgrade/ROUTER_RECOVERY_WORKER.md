@@ -33,3 +33,7 @@ The worker also processes the existing `expiry_cron` automation jobs, so deploy 
 5. If verification times out, inspect router reachability, RouterOS API enablement, API credentials, firewall rules, and WireGuard tunnel state. Do not repeat reboot/upgrade solely because verification timed out.
 
 No production router command is issued by the worker; only the original authenticated API action can dispatch maintenance.
+
+## Guided configuration audit
+
+Guided router configuration mutations are also recorded in the tenant's router operation history. The audit stores the section, operation, RouterOS item identifier, allowlisted scalar attributes, actor, and linked pre-change backup/automatic rollback job IDs when applicable. Free-text `comment` values are deliberately omitted from the audit to avoid persisting arbitrary text that could contain sensitive information. Existing snapshot-before-change and timed rollback behavior remains in place.
