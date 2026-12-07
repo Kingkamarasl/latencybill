@@ -1446,57 +1446,77 @@ function generateVoucherCode(len = 10) {
 
 // Generate a batch of vouchers
 app.post('/api/vouchers/generate', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  const body = req.body || {};
+  const count = Number(body.count);
+  const maxUses = body.maxUses === undefined ? 1 : Number(body.maxUses);
+  const amountInput = body.amountPaid === undefined || body.amountPaid === null || body.amountPaid === ''
+    ? null : Number(body.amountPaid);
+  const expiresInDays = body.expiresInDays === undefined || body.expiresInDays === null || body.expiresInDays === ''
+    ? null : Number(body.expiresInDays);
+  const planId = typeof body.planId === 'string' ? body.planId.trim() : '';
+  const batchIdInput = typeof body.batchId === 'string' ? body.batchId.trim() : '';
+  const currencyInput = typeof body.currency === 'string' ? body.currency.trim().toUpperCase() : '';
+
+  if (!Number.isInteger(count) || count < 1 || count > 1000) {
+    return res.status(400).json({ error: 'count must be a whole number between 1 and 1000' });
+  }
+  if (!planId) return res.status(400).json({ error: 'planId required' });
+  if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 1000) {
+    return res.status(400).json({ error: 'maxUses must be a whole number between 1 and 1000' });
+  }
+  if (amountInput !== null && (!Number.isFinite(amountInput) || amountInput < 0 || amountInput > 100000000)) {
+    return res.status(400).json({ error: 'amountPaid must be a valid non-negative amount' });
+  }
+  if (expiresInDays !== null && (!Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > 3650)) {
+    return res.status(400).json({ error: 'expiresInDays must be a whole number between 1 and 3650' });
+  }
+  if (currencyInput && !/^[A-Z]{3}$/.test(currencyInput)) {
+    return res.status(400).json({ error: 'currency must be a 3-letter ISO currency code' });
+  }
+  if (batchIdInput.length > 100) return res.status(400).json({ error: 'batchId must be 100 characters or fewer' });
+
+  const client = await pool.connect();
   try {
-    const { count, planId, amountPaid, currency, expiresInDays, batchId, maxUses = 1 } = req.body;
-
-    if (!count || count < 1 || count > 1000) {
-      return res.status(400).json({ error: 'count must be between 1 and 1000' });
-    }
-    if (!planId) {
-      return res.status(400).json({ error: 'planId required' });
-    }
-
-    // Verify plan exists in this tenant
-    const planResult = await pool.query('SELECT id, price, currency FROM plans WHERE id = $1 AND tenant_id = $2', [planId, req.tenant.id]);
-    if (planResult.rows.length === 0) {
+    const planResult = await client.query(
+      'SELECT id, price, currency FROM plans WHERE id = $1 AND tenant_id = $2',
+      [planId, req.tenant.id]
+    );
+    if (!planResult.rows.length) {
+      client.release();
       return res.status(404).json({ error: 'Plan not found' });
     }
     const plan = planResult.rows[0];
-
-    const finalBatchId = batchId || `batch_${Date.now()}`;
-    const finalAmount = amountPaid !== undefined ? amountPaid : plan.price;
-    const finalCurrency = currency || plan.currency;
-    const expiresAt = expiresInDays ? new Date(Date.now() + expiresInDays * 86400000) : null;
-
+    const finalBatchId = batchIdInput || `batch_${Date.now()}_${generateVoucherCode().slice(-6)}`;
+    const finalAmount = amountInput === null ? Number(plan.price) : amountInput;
+    const finalCurrency = currencyInput || String(plan.currency || 'USD').toUpperCase();
+    const expiresAt = expiresInDays === null ? null : new Date(Date.now() + expiresInDays * 86400000);
     const vouchers = [];
+
+    await client.query('BEGIN');
     for (let i = 0; i < count; i++) {
       let inserted = null;
-      // Rely on the UNIQUE(code) constraint; retry a few times on collision
       for (let attempts = 0; attempts < 10 && !inserted; attempts++) {
         const code = generateVoucherCode();
-        try {
-          const insert = await pool.query(`
-            INSERT INTO vouchers (code, plan_id, amount_paid, currency, expires_at, max_uses, batch_id, created_by, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            RETURNING id, code, plan_id, amount_paid, currency, status, expires_at, max_uses, batch_id, created_at
-          `, [code, planId, finalAmount, finalCurrency, expiresAt, maxUses, finalBatchId, req.user.id, req.tenant.id]);
-          inserted = insert.rows[0];
-        } catch (err) {
-          if (err.code !== '23505') throw err; // unique violation => retry
-        }
+        const result = await client.query(`
+          INSERT INTO vouchers
+            (code, plan_id, amount_paid, currency, expires_at, max_uses, batch_id, created_by, tenant_id)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          ON CONFLICT (code) DO NOTHING
+          RETURNING id, code, plan_id, amount_paid, currency, status, expires_at, max_uses, batch_id, created_at
+        `, [code, planId, finalAmount, finalCurrency, expiresAt, maxUses, finalBatchId, req.user.id, req.tenant.id]);
+        inserted = result.rows[0] || null;
       }
-      if (!inserted) throw new Error('Failed to generate unique voucher code');
+      if (!inserted) throw new Error('Could not generate a unique voucher code after several attempts');
       vouchers.push(inserted);
     }
-
-    res.status(201).json({
-      batchId: finalBatchId,
-      count: vouchers.length,
-      vouchers
-    });
+    await client.query('COMMIT');
+    return res.status(201).json({ batchId: finalBatchId, count: vouchers.length, vouchers });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Voucher generation failed' });
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Voucher batch generation failed:', err);
+    return res.status(500).json({ error: 'Voucher generation failed; no partial batch was saved' });
+  } finally {
+    client.release();
   }
 });
 
