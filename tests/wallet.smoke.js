@@ -203,7 +203,7 @@ function findQuery(queries, pattern) {
     check('renewal window capped with LEAST(window, cycle)',
       candidates && /LEAST\(interval '3 days',/.test(candidates.sql));
     check('window CASE covers daily cycle', candidates && /WHEN 'daily' THEN interval '1 day'/.test(candidates.sql));
-    check('tenant filter is mandatory', candidates && /AND c\\.tenant_id = \\$1/.test(candidates.sql));
+    check('tenant filter is mandatory', candidates && /AND c\.tenant_id = \$1/.test(candidates.sql));
     check('tenant id is bound as query parameter', candidates && candidates.params[0] === 'ten-1');
     check('both customers renewed', results.length === 2 && results.every((r) => r.success === true));
 
