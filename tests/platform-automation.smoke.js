@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const express = require('express');
-const { registerPlatformAutomationRoutes } = require('../routes/platform/automation');
+const { registerPlatformAutomationRoutes, safeError } = require('../routes/platform/automation');
 const { makePlatformGuards } = require('../routes/platform/guards');
 
 const RUN_ID = '3c4b1a4e-2f6a-4f8a-9d71-4f9a1c2b3d4e';
@@ -52,6 +52,9 @@ async function call(method, path, req = {}) {
   return res;
 }
 (async () => {
+  assert.equal(safeError('Authorization: Bearer abc123'), 'Bearer [redacted]');
+  assert.equal(safeError('{\"token\":\"secret-value\"}'), '{\"token\":\"[redacted]\"}');
+
   const summary = await call('GET', '/automation/summary');
   assert.equal(summary.statusCode, 200);
   assert.equal(summary.body.metrics.runs_24h, 4);
