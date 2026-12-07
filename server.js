@@ -2688,10 +2688,17 @@ app.post('/api/customers/:id/disconnect', authenticateToken, requireRole('admin'
       VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
     `, [customerId, session.device_id, session.session_id, success, success ? null : 'Failed to send', req.tenant.id]);
 
-    // Mark session inactive
-    await pool.query('UPDATE sessions SET is_active = false, stop_time = NOW() WHERE session_id = $1', [session.session_id]);
+    // Only close accounting state after the NAS confirms the disconnect.
+    // If no ACK arrives, keep the session visible so staff can retry safely.
+    if (success) {
+      await pool.query(`
+        UPDATE sessions
+        SET is_active = FALSE, stop_time = NOW(), terminate_cause = 'Admin-Reset', updated_at = NOW()
+        WHERE session_id = $1 AND customer_id = $2 AND tenant_id = $3
+      `, [session.session_id, customerId, req.tenant.id]);
+    }
 
-    res.json({ success, message: success ? 'Disconnect sent' : 'Disconnect failed' });
+    res.json({ success, message: success ? 'Disconnect acknowledged' : 'Disconnect failed; session remains active for retry' });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Disconnect failed' });
