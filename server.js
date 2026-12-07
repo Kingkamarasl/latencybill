@@ -1540,15 +1540,28 @@ app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
 // Advanced voucher operations (tenant-scoped; never mutate redeemed vouchers).
 function voucherFilterParts(query, params) {
   const clauses = [];
-  if (query.status) { params.push(String(query.status)); clauses.push(`v.status = ${params.length}`); }
-  if (query.batchId) { params.push(String(query.batchId)); clauses.push(`v.batch_id = ${params.length}`); }
-  if (query.planId) { params.push(String(query.planId)); clauses.push(`v.plan_id = ${params.length}`); }
-  if (query.search) {
-    params.push(`%${String(query.search).trim().slice(0, 100)}%`);
-    clauses.push(`(v.code ILIKE ${params.length} OR COALESCE(v.batch_id, '') ILIKE ${params.length} OR COALESCE(c.username, '') ILIKE ${params.length})`);
+  if (query.status === 'expired') {
+    clauses.push(\`(v.status = 'expired' OR (v.expires_at IS NOT NULL AND v.expires_at <= NOW()))\`);
+  } else if (query.status === 'unused') {
+    clauses.push(\`v.status = 'unused' AND (v.expires_at IS NULL OR v.expires_at > NOW())\`);
+  } else if (query.status) {
+    params.push(String(query.status));
+    clauses.push(\`v.status = $\${params.length}\`);
   }
-  if (query.dateFrom) { params.push(query.dateFrom); clauses.push(`v.created_at >= ${params.length}::date`); }
-  if (query.dateTo) { params.push(query.dateTo); clauses.push(`v.created_at < (${params.length}::date + INTERVAL '1 day')`); }
+  if (query.batchId) { params.push(String(query.batchId)); clauses.push(\`v.batch_id = $\${params.length}\`); }
+  if (query.planId) { params.push(String(query.planId)); clauses.push(\`v.plan_id = $\${params.length}\`); }
+  if (query.search) {
+    params.push(\`%\${String(query.search).trim().slice(0, 100)}%\`);
+    clauses.push(\`(v.code ILIKE $\${params.length} OR COALESCE(v.batch_id, '') ILIKE $\${params.length} OR COALESCE(c.username, '') ILIKE $\${params.length})\`);
+  }
+  if (query.dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(String(query.dateFrom))) {
+    params.push(query.dateFrom);
+    clauses.push(\`v.created_at >= $\${params.length}::date\`);
+  }
+  if (query.dateTo && /^\d{4}-\d{2}-\d{2}$/.test(String(query.dateTo))) {
+    params.push(query.dateTo);
+    clauses.push(\`v.created_at < ($\${params.length}::date + INTERVAL '1 day')\`);
+  }
   return clauses;
 }
 
