@@ -2904,18 +2904,42 @@ app.post('/api/devices/maintenance/windows/:id/approve', authenticateToken, requ
 });
 
 app.post('/api/devices/maintenance/windows/:id/cancel', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  const client = await pool.connect();
   try {
-    const result = await pool.query(`
+    await client.query('BEGIN');
+    const selected = await client.query(`
+      SELECT id, status FROM router_maintenance_windows
+      WHERE id = $1 AND tenant_id = $2
+      FOR UPDATE
+    `, [req.params.id, req.tenant.id]);
+    if (!selected.rows.length || selected.rows[0].status !== 'planned') {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Planned maintenance window not found' });
+    }
+    const active = await client.query(`
+      SELECT COUNT(*)::int AS total
+      FROM router_maintenance_tasks
+      WHERE window_id = $1 AND tenant_id = $2
+        AND execution_status IN ('running', 'awaiting_verification')
+    `, [req.params.id, req.tenant.id]);
+    if (active.rows[0].total > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'This window has a task in progress or awaiting recovery verification and can no longer be cancelled safely.' });
+    }
+    const result = await client.query(`
       UPDATE router_maintenance_windows
       SET status = 'cancelled', updated_at = NOW()
       WHERE id = $1 AND tenant_id = $2 AND status = 'planned'
       RETURNING id, status, updated_at
     `, [req.params.id, req.tenant.id]);
-    if (!result.rows.length) return res.status(404).json({ error: 'Planned maintenance window not found' });
-    res.json(result.rows[0]);
+    await client.query('COMMIT');
+    return res.json(result.rows[0]);
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
     console.error('Cancel maintenance window failed:', err);
-    res.status(500).json({ error: 'Failed to cancel maintenance window' });
+    return res.status(500).json({ error: 'Failed to cancel maintenance window' });
+  } finally {
+    client.release();
   }
 });
 
