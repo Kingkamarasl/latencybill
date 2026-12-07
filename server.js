@@ -646,6 +646,14 @@ app.delete('/api/network-policies/:id', authenticateToken, requireRole('admin', 
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Unassign this policy from all customers before deleting it' });
     }
+    const activeSessions = await client.query(
+      'SELECT COUNT(*)::int AS n FROM sessions WHERE tenant_id = $1 AND network_policy_id = $2 AND is_active = TRUE',
+      [req.tenant.id, req.params.id]
+    );
+    if (Number(activeSessions.rows[0].n) > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'This policy is still attached to active RADIUS sessions. Wait for them to disconnect before deleting it.' });
+    }
     await client.query(
       'DELETE FROM network_access_policies WHERE id = $1 AND tenant_id = $2',
       [req.params.id, req.tenant.id]
