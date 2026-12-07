@@ -1607,20 +1607,7 @@ app.post('/api/vouchers/redeem', authenticateToken, requireRole('customer'), asy
 // ===========================================================================
 // CAPTIVE PORTAL — public tenant branding and authenticated settings
 // ===========================================================================
-function normalizePortalAssetUrl(value, fieldName) {
-  if (value === undefined || value === null || value === '') return null;
-  if (typeof value !== 'string' || value.length > 2048) {
-    throw Object.assign(new Error(fieldName + ' must be a valid HTTPS URL'), { statusCode: 400 });
-  }
-  let parsed;
-  try { parsed = new URL(value); } catch (_) {
-    throw Object.assign(new Error(fieldName + ' must be a valid HTTPS URL'), { statusCode: 400 });
-  }
-  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
-    throw Object.assign(new Error(fieldName + ' must use HTTPS and cannot contain embedded credentials'), { statusCode: 400 });
-  }
-  return parsed.toString();
-}
+const { validateCaptivePortalSettings } = require('./lib/captive-portal');
 
 app.get('/api/portal/:subdomain/config', async (req, res) => {
   try {
@@ -1696,21 +1683,10 @@ app.get('/api/portal/settings', authenticateToken, requireStaff, async (req, res
 
 app.put('/api/portal/settings', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
   try {
-    const body = req.body || {};
-    const title = typeof body.title === 'string' ? body.title.trim() : '';
-    const welcomeMessage = typeof body.welcomeMessage === 'string' ? body.welcomeMessage.trim() : '';
-    const termsText = typeof body.termsText === 'string' ? body.termsText : '';
-    const supportContact = typeof body.supportContact === 'string' ? body.supportContact.trim() : '';
-    const primaryColor = typeof body.primaryColor === 'string' ? body.primaryColor.toUpperCase() : '#2563EB';
-    if (!title || title.length > 120) return res.status(400).json({ error: 'Portal title is required and must be 120 characters or fewer' });
-    if (!welcomeMessage || welcomeMessage.length > 500) return res.status(400).json({ error: 'Welcome message is required and must be 500 characters or fewer' });
-    if (termsText.length > 5000) return res.status(400).json({ error: 'Terms text must be 5000 characters or fewer' });
-    if (supportContact.length > 120) return res.status(400).json({ error: 'Support contact must be 120 characters or fewer' });
-    if (!/^#[0-9A-F]{6}$/.test(primaryColor)) return res.status(400).json({ error: 'Primary color must be a six-digit hex color' });
-    if (typeof body.enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be true or false' });
+    const validation = validateCaptivePortalSettings(req.body || {});
+    if (!validation.ok) return res.status(400).json({ error: validation.error });
+    const { enabled, title, welcomeMessage, termsText, supportContact, primaryColor, logoUrl, backgroundUrl } = validation.value;
 
-    const logoUrl = normalizePortalAssetUrl(body.logoUrl, 'logoUrl');
-    const backgroundUrl = normalizePortalAssetUrl(body.backgroundUrl, 'backgroundUrl');
     const result = await pool.query(`
       INSERT INTO tenant_portal_settings
         (tenant_id, enabled, portal_title, welcome_message, logo_url, background_url,
@@ -1736,7 +1712,7 @@ app.put('/api/portal/settings', authenticateToken, requireRole('admin', 'operato
         (actor_type, actor_id, actor_username, action, entity_type, tenant_id, new_values)
       VALUES ('admin', $1, $2, 'captive_portal_update', 'captive_portal', $3, $4::jsonb)
     `, [req.user.id, req.user.username || null, req.tenant.id, JSON.stringify({
-      enabled: body.enabled, title, primaryColor, hasLogo: Boolean(logoUrl), hasBackground: Boolean(backgroundUrl)
+      enabled, title, primaryColor, hasLogo: Boolean(logoUrl), hasBackground: Boolean(backgroundUrl)
     })]);
     const row = result.rows[0];
     return res.json({
