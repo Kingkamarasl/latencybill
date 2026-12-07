@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  getAutomationJob, getAutomationSummary, listAutomationJobs,
-  type AutomationJob, type AutomationSummary
+  getAutomationJob, getAutomationSummary, listAutomationJobs, listAutomationQueue,
+  type AutomationJob, type AutomationQueueJob, type AutomationSummary
 } from '../lib/api';
 
 const STATUSES = ['all', 'queued', 'running', 'succeeded', 'failed', 'skipped'] as const;
@@ -26,6 +26,7 @@ function statusClass(status: string): string {
 export default function Automation() {
   const [summary, setSummary] = useState<AutomationSummary | null>(null);
   const [jobs, setJobs] = useState<AutomationJob[]>([]);
+  const [queueJobs, setQueueJobs] = useState<AutomationQueueJob[]>([]);
   const [selected, setSelected] = useState<AutomationJob | null>(null);
   const [status, setStatus] = useState<StatusFilter>('all');
   const [jobKey, setJobKey] = useState('');
@@ -36,16 +37,18 @@ export default function Automation() {
   const load = useCallback(async (append = false, nextCursor?: string | null) => {
     setLoading(true);
     try {
-      const [overview, result] = await Promise.all([
+      const [overview, result, queue] = await Promise.all([
         getAutomationSummary(),
         listAutomationJobs({
           status: status === 'all' ? undefined : status,
           jobKey: jobKey.trim() || undefined,
           limit: 25,
           cursor: append ? (nextCursor || undefined) : undefined
-        })
+        }),
+        listAutomationQueue()
       ]);
       setSummary(overview);
+      setQueueJobs(queue.jobs);
       setJobs((current) => append ? [...current, ...result.jobs] : result.jobs);
       setCursor(result.nextCursor);
       setError(null);
@@ -68,6 +71,7 @@ export default function Automation() {
   };
 
   const metrics = summary?.metrics;
+  const queueMetrics = summary?.queue;
   return (
     <>
       <div className="panel spread">
@@ -82,7 +86,8 @@ export default function Automation() {
         {[
           ['Runs · 24 hours', metrics?.runs_24h ?? '—'],
           ['Running now', metrics?.running ?? '—'],
-          ['Queued', metrics?.queued ?? '—'],
+          ['Queued · queue', queueMetrics?.queued ?? '—'],
+          ['Dead-lettered', queueMetrics?.dead ?? '—'],
           ['Failed · 24 hours', metrics?.failed_24h ?? '—'],
           ['Failed · all time', metrics?.failed_total ?? '—']
         ].map(([label, value]) => (
@@ -94,6 +99,33 @@ export default function Automation() {
       </div>
 
       {error && <div className="panel error" role="alert">{error}</div>}
+
+      <div className="panel">
+        <div className="spread" style={{ marginBottom: 12 }}>
+          <h3 style={{ margin: 0 }}>Worker queue</h3>
+          <span className="muted">{queueMetrics?.running ?? 0} running · {queueMetrics?.queued ?? 0} queued · {queueMetrics?.dead ?? 0} dead-lettered</span>
+        </div>
+        <p className="muted">Oldest queued job: {when(queueMetrics?.oldest_queued_at || null)}. Jobs in the dead-letter state require investigation; they are not automatically replayed.</p>
+        <div style={{ overflowX: 'auto' }}>
+          <table>
+            <thead><tr><th>Created</th><th>Job</th><th>Tenant scope</th><th>Queue state</th><th>Attempts</th><th>Lease / Worker</th><th>Last error</th></tr></thead>
+            <tbody>
+              {queueJobs.map((job) => (
+                <tr key={job.id}>
+                  <td className="muted">{when(job.created_at)}</td>
+                  <td><code>{job.job_key}</code></td>
+                  <td>{job.tenant_id || 'All tenants'}</td>
+                  <td><span className={'badge ' + statusClass(job.status === 'dead' ? 'failed' : job.status)}>{job.status}</span></td>
+                  <td>{job.attempt_count}/{job.max_attempts}</td>
+                  <td className="muted">{job.locked_by || (job.lease_expires_at ? when(job.lease_expires_at) : '—')}</td>
+                  <td className="error">{job.last_error || '—'}</td>
+                </tr>
+              ))}
+              {!queueJobs.length && <tr><td colSpan={7} className="muted">No queued automation jobs yet. The scheduler will enqueue the next hourly expiry cycle.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       <div className="panel">
         <div className="spread" style={{ marginBottom: 12 }}>
