@@ -19,6 +19,7 @@ if (!databaseUrl) {
 
 const pool = new Pool({ connectionString: databaseUrl, max: 5 });
 const recipientId = randomUUID();
+const cleanupRecipientIds = [recipientId];
 const jobKey = randomUUID();
 
 async function main() {
@@ -52,6 +53,7 @@ async function main() {
 
   // Failed sends release the lease and can be retried immediately.
   const retryRecipient = randomUUID();
+  cleanupRecipientIds.push(retryRecipient);
   const failedClaim = await claimNotification(pool, {
     recipientId: retryRecipient, template: 'integration_test', channel: 'email'
   });
@@ -108,9 +110,10 @@ main()
   })
   .finally(async () => {
     try {
-      await pool.query('DELETE FROM automation_notification_claims WHERE recipient_id = ANY($1::uuid[])', [[recipientId]]);
-      await pool.query('DELETE FROM automation_notification_claims WHERE template = $1 AND recipient_id = $2', ['integration_test', recipientId]);
-      await pool.query('DELETE FROM automation_notification_claims WHERE template = $1 AND recipient_id <> $2 AND recipient_id = ANY($3::uuid[])', ['integration_test', recipientId, []]);
+      await pool.query(
+        'DELETE FROM automation_notification_claims WHERE recipient_id = ANY($1::uuid[])',
+        [cleanupRecipientIds]
+      );
       await pool.query('DELETE FROM automation_job_runs WHERE idempotency_key = $1', [jobKey]);
     } catch (_) {}
     await pool.end();
