@@ -2794,7 +2794,7 @@ app.post('/api/devices/maintenance/windows', authenticateToken, requireRole('adm
   const { title, notes, startsAt, endsAt, timezone, tasks } = req.body || {};
   const cleanTitle = typeof title === 'string' ? title.trim() : '';
   if (!cleanTitle || cleanTitle.length > 120) return res.status(400).json({ error: 'A title of 1–120 characters is required' });
-  const isoWithZone = /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,3})?)?(?:Z|[+-]\\d{2}:\\d{2})$/;
+  const isoWithZone = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?)(?:Z|[+-]\d{2}:\d{2})$/;
   if (typeof startsAt !== 'string' || !isoWithZone.test(startsAt) ||
       typeof endsAt !== 'string' || !isoWithZone.test(endsAt)) {
     return res.status(400).json({ error: 'Start and end times must be ISO timestamps with an explicit timezone' });
