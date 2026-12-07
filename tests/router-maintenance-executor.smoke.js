@@ -32,13 +32,18 @@ function mockPool(taskOverrides = {}) {
     id: deviceId,
     api_enabled: false
   };
+  async function query(sql, params) {
+    calls.push({ sql, params });
+    if (sql.includes('SELECT t.id AS task_id')) return { rows: [{ ...task, ...taskOverrides }] };
+    if (sql.includes('UPDATE router_maintenance_tasks')) return { rows: [{ id: taskId, execution_status: params[0] }] };
+    if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql.trim())) return { rows: [] };
+    throw new Error('Unexpected SQL in smoke test: ' + sql.slice(0, 100));
+  }
   return {
     calls,
-    async query(sql, params) {
-      calls.push({ sql, params });
-      if (sql.includes('SELECT t.id AS task_id')) return { rows: [{ ...task, ...taskOverrides }] };
-      if (sql.includes('UPDATE router_maintenance_tasks')) return { rows: [{ id: taskId, execution_status: params[0] }] };
-      throw new Error('Unexpected SQL in smoke test: ' + sql.slice(0, 100));
+    query,
+    async connect() {
+      return { query, release() {} };
     }
   };
 }
