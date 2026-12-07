@@ -8,7 +8,7 @@
 
 CREATE TABLE IF NOT EXISTS automation_jobs (
     id                  UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    tenant_id           UUID REFERENCES tenants(id) ON DELETE SET NULL,
+    tenant_id           UUID REFERENCES tenants(id) ON DELETE CASCADE,
     job_key             VARCHAR(100) NOT NULL,
     payload             JSONB NOT NULL DEFAULT '{}'::jsonb,
     status              VARCHAR(20) NOT NULL DEFAULT 'queued'
