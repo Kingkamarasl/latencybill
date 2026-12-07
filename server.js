@@ -2762,31 +2762,164 @@ app.get('/api/devices/:id/discovery', authenticateToken, requireStaff, nasFlag, 
 
 // --- Actions -----------------------------------------------------------------
 
+app.get('/api/devices/:id/operations', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const device = await getOwnedDevice(req.params.id, req.tenant.id);
+    if (!device) return res.status(404).json({ error: 'Device not found' });
+    const result = await pool.query(`
+      SELECT id, actor_name, action, parameters, status, result_summary, error_message,
+             requested_at, dispatched_at, completed_at, verification_attempts,
+             verified_version, verified_uptime, verification_message
+      FROM router_operations
+      WHERE tenant_id = $1 AND device_id = $2
+      ORDER BY requested_at DESC
+      LIMIT 50
+    `, [req.tenant.id, device.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to load router operation history' });
+  }
+});
+
+app.post('/api/devices/:id/operations/:operationId/verification', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  try {
+    const device = await getOwnedDevice(req.params.id, req.tenant.id);
+    if (!device) return res.status(404).json({ error: 'Device not found' });
+    const { status, attempts, version, uptime, message } = req.body || {};
+    if (!['verified', 'verification_timeout'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid verification status' });
+    }
+    const operation = await pool.query(`
+      SELECT id, status, action FROM router_operations
+      WHERE id = $1 AND tenant_id = $2 AND device_id = $3
+    `, [req.params.operationId, req.tenant.id, device.id]);
+    if (!operation.rows[0]) return res.status(404).json({ error: 'Operation not found' });
+    if (!['reboot', 'installUpgrade'].includes(operation.rows[0].action)) {
+      return res.status(400).json({ error: 'This operation does not support recovery verification' });
+    }
+    if (operation.rows[0].status !== 'dispatched') {
+      return res.status(409).json({ error: 'Operation is no longer awaiting recovery verification', status: operation.rows[0].status });
+    }
+    const safeAttempts = Number.isInteger(attempts) ? Math.max(0, Math.min(100, attempts)) : null;
+    const safeVersion = typeof version === 'string' ? version.slice(0, 100) : null;
+    const safeUptime = typeof uptime === 'string' ? uptime.slice(0, 100) : null;
+    const safeMessage = typeof message === 'string' ? message.slice(0, 500) : null;
+    const updated = await pool.query(`
+      UPDATE router_operations
+      SET status = $1, completed_at = NOW(), verification_attempts = $2,
+          verified_version = $3, verified_uptime = $4, verification_message = $5
+      WHERE id = $6 AND tenant_id = $7 AND device_id = $8 AND status = 'dispatched'
+      RETURNING id, status
+    `, [status, safeAttempts, safeVersion, safeUptime, safeMessage, req.params.operationId, req.tenant.id, device.id]);
+    if (!updated.rows[0]) return res.status(409).json({ error: 'Operation verification was already recorded' });
+    await pool.query(`
+      INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+      VALUES ($1, $2, $3, $4::jsonb)
+    `, [req.params.operationId, req.tenant.id, status, JSON.stringify({
+      attempts: safeAttempts, version: safeVersion, uptime: safeUptime, message: safeMessage
+    })]);
+    res.json(updated.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to record router recovery verification' });
+  }
+});
+
+// --- Actions -----------------------------------------------------------------
+
 app.post('/api/devices/:id/actions', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  let operationId = null;
   try {
     const device = await getOwnedDevice(req.params.id, req.tenant.id);
     if (!device) return res.status(404).json({ error: 'Device not found' });
 
     const { action, params } = req.body || {};
+    const actionParams = params && typeof params === 'object' ? params : {};
+    const auditedActions = new Set(['reboot', 'installUpgrade', 'rename', 'portSet', 'capsmanConfigSet', 'kickClient']);
+    const allowedParamKeys = {
+      rename: ['name'], portSet: ['port', 'disabled'],
+      capsmanConfigSet: ['id', 'ssid', 'channel', 'country', 'txPower'],
+      kickClient: ['mac']
+    };
+    const safeParams = {};
+    for (const key of (allowedParamKeys[action] || [])) {
+      const value = actionParams[key];
+      if (['string', 'number', 'boolean'].includes(typeof value)) safeParams[key] = String(value).slice(0, 160);
+    }
 
-    // Firmware install is irreversible on the router — snapshot first
-    if (action === 'installUpgrade' && params && params.confirm === true) {
+    if (auditedActions.has(action)) {
+      const inserted = await pool.query(`
+        INSERT INTO router_operations (tenant_id, device_id, actor_id, actor_name, action, parameters)
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb) RETURNING id
+      `, [req.tenant.id, device.id, req.user.id || null,
+        req.user.username || req.user.email || null, action, JSON.stringify(safeParams)]);
+      operationId = inserted.rows[0].id;
+      await pool.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, 'requested', '{}'::jsonb)
+      `, [operationId, req.tenant.id]);
+    }
+
+    // Firmware install is irreversible on the router — snapshot first.
+    if (action === 'installUpgrade' && actionParams.confirm === true) {
       try {
         await saveSnapshot(device, { label: 'pre-upgrade', source: 'pre-change', createdBy: req.user.id, tenantId: req.tenant.id });
       } catch (snapErr) {
-        return res.status(409).json({ error: 'Pre-upgrade snapshot failed, upgrade refused: ' + snapErr.message });
+        if (operationId) {
+          await pool.query(`UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1 WHERE id = $2 AND tenant_id = $3`,
+            ['Pre-upgrade snapshot failed: ' + snapErr.message, operationId, req.tenant.id]);
+          await pool.query(`INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details) VALUES ($1, $2, 'failed', $3::jsonb)`,
+            [operationId, req.tenant.id, JSON.stringify({ reason: 'pre-upgrade snapshot failed' })]);
+        }
+        return res.status(409).json({ error: 'Pre-upgrade snapshot failed, upgrade refused: ' + snapErr.message, operationId });
       }
     }
 
-    const result = await routerosService.runAction(device, action, params || {});
+    let result;
+    try {
+      result = await routerosService.runAction(device, action, actionParams);
+      if (action === 'rename' && result.ok) {
+        await pool.query('UPDATE mikrotik_devices SET name = $1, updated_at = NOW() WHERE id = $2', [result.name, device.id]);
+      }
+    } catch (actionErr) {
+      if (operationId) {
+        await pool.query(`UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1 WHERE id = $2 AND tenant_id = $3`,
+          [String(actionErr.message || 'Router action failed').slice(0, 1000), operationId, req.tenant.id]);
+        await pool.query(`INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details) VALUES ($1, $2, 'failed', $3::jsonb)`,
+          [operationId, req.tenant.id, JSON.stringify({ error: String(actionErr.message || 'Router action failed').slice(0, 500) })]);
+      }
+      throw actionErr;
+    }
 
-    if (action === 'rename' && result.ok) {
-      await pool.query('UPDATE mikrotik_devices SET name = $1, updated_at = NOW() WHERE id = $2', [result.name, device.id]);
+    if (operationId) {
+      const dispatched = ['reboot', 'installUpgrade'].includes(action) && result.sent === true;
+      const status = dispatched ? 'dispatched' : 'succeeded';
+      const summary = { sent: result.sent === true, ok: result.ok === true, note: result.note || null };
+      await pool.query(`
+        UPDATE router_operations
+        SET status = $1, dispatched_at = CASE WHEN $1 = 'dispatched' THEN NOW() ELSE dispatched_at END,
+            completed_at = CASE WHEN $1 = 'succeeded' THEN NOW() ELSE completed_at END,
+            result_summary = $2::jsonb
+        WHERE id = $3 AND tenant_id = $4
+      `, [status, JSON.stringify(summary), operationId, req.tenant.id]);
+      await pool.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, $3, $4::jsonb)
+      `, [operationId, req.tenant.id, status, JSON.stringify(summary)]);
+      return res.json({ ...result, operationId });
     }
 
     res.json(result);
   } catch (err) {
-    res.status(routerErrorStatus(err)).json({ error: err.message });
+    if (operationId) {
+      try {
+        await pool.query(`UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1
+          WHERE id = $2 AND tenant_id = $3 AND status = 'requested'`,
+        [String(err.message || 'Router action failed').slice(0, 1000), operationId, req.tenant.id]);
+      } catch (auditErr) { console.error('Failed to finalize router operation audit:', auditErr); }
+    }
+    res.status(routerErrorStatus(err)).json({ error: err.message, operationId });
   }
 });
 
