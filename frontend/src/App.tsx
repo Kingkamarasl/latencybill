@@ -24,6 +24,7 @@ const Invoices = lazy(() => import('@/pages/Invoices'));
 const Payments = lazy(() => import('@/pages/Payments'));
 const Vouchers = lazy(() => import('@/pages/Vouchers'));
 const Bandwidth = lazy(() => import('@/pages/Bandwidth'));
+const NetworkActivity = lazy(() => import('@/pages/NetworkActivity'));
 const Support = lazy(() => import('@/pages/Support'));
 const Alerts = lazy(() => import('@/pages/Alerts'));
 const Reports = lazy(() => import('@/pages/Reports'));
@@ -63,6 +64,7 @@ export default function App() {
             <Route path="alerts" element={<Alerts />} />
             <Route path="reports" element={<Reports />} />
             <Route path="bandwidth" element={<Bandwidth />} />
+            <Route path="network/activity" element={<NetworkActivity />} />
             <Route path="settings" element={<Settings />} />
             <Route path="account/security" element={<AccountSecurity />} />
             <Route path="account/team" element={<AccountTeam />} />
