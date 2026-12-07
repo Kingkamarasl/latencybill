@@ -46,20 +46,35 @@ export default function NetworkActivity() {
   const [statusError, setStatusError] = useState('');
   const canAdmin = getAuth()?.user.role === 'admin';
   const [setupBusy, setSetupBusy] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
     let active = true;
-    Promise.all([getNetworkTelemetryStatus(), listDevices(), listCustomers()])
-      .then(([telemetry, routerList, customerList]) => {
+    Promise.all([listDevices(), listCustomers()])
+      .then(([routerList, customerList]) => {
         if (!active) return;
-        setStatus(telemetry.data);
         setDevices(routerList.data);
         setCustomers(customerList.data);
       })
       .catch((err) => {
+        if (active) setStatusError(err.response?.data?.error || 'Could not load network filter options');
+      });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    getNetworkTelemetryStatus()
+      .then((response) => { if (active) setStatus(response.data); })
+      .catch((err) => {
         if (active) setStatusError(err.response?.data?.error || 'Could not load network telemetry settings');
       });
     return () => { active = false; };
+  }, [refreshKey]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setRefreshKey((value) => value + 1), 30000);
+    return () => window.clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -89,7 +104,7 @@ export default function NetworkActivity() {
       })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [from, deviceId, customerId]);
+  }, [from, deviceId, customerId, refreshKey]);
 
   const totals = useMemo(() => ({
     bytes: flows.reduce((sum, flow) => sum + (Number(flow.bytes) || 0), 0),
@@ -124,7 +139,9 @@ export default function NetworkActivity() {
             Flow-level traffic metadata from registered MikroTik routers. This is not a browsing-history or packet-inspection tool.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-gray-500">Auto-refresh: 30 seconds</span>
+          <button type="button" onClick={() => setRefreshKey((value) => value + 1)} className="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50">Refresh now</button>
           <span className={status?.listening ? 'rounded-full bg-green-100 px-3 py-1 text-xs font-semibold text-green-700' : 'rounded-full bg-gray-100 px-3 py-1 text-xs font-semibold text-gray-600'}>
             {status?.listening ? 'Collector listening' : status?.enabled ? 'Collector unavailable' : 'Collector disabled'}
           </span>
