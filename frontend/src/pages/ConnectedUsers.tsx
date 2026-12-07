@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { Activity, RefreshCw, Search, Power, Users, ArrowDownToLine, ArrowUpFromLine } from 'lucide-react';
-import { disconnectSession, listConnectedUsers } from '@/lib/api';
+import { disconnectSession, listConnectedUsers, setCustomerAccess } from '@/lib/api';
 import type { ConnectedUser } from '@/lib/types';
 
 function formatBytes(value: number) {
@@ -51,6 +52,29 @@ export default function ConnectedUsers() {
     download: users.reduce((sum, item) => sum + Number(item.output_octets || 0), 0),
     blocked: users.filter((item) => item.customer_status === 'suspended').length
   }), [users]);
+
+  async function handleToggleAccess(user: ConnectedUser) {
+    const blocked = user.customer_status === 'active';
+    if (!confirm(blocked
+      ? `Block ${user.username} and disconnect all active sessions?`
+      : `Unblock ${user.username}? They will be allowed to reconnect.`)) return;
+    setBusy(user.id);
+    setError('');
+    setNotice('');
+    try {
+      const response = await setCustomerAccess(
+        user.customer_id, blocked, blocked ? 'Blocked from connected users monitor' : 'Unblocked from connected users monitor'
+      );
+      setNotice(blocked
+        ? `Account blocked. ${response.data.sessionsDisconnected} session(s) disconnected; ${response.data.sessionsFailed} not acknowledged.`
+        : 'Account unblocked. Subscriber can reconnect.');
+      await loadUsers();
+    } catch (err: any) {
+      setError(err.response?.data?.error || 'Could not change subscriber access.');
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function handleDisconnect(user: ConnectedUser) {
     if (!confirm(`Disconnect the active session for ${user.username} on ${user.device_name}?`)) return;
@@ -113,16 +137,22 @@ export default function ConnectedUsers() {
                 : users.length === 0 ? <tr><td colSpan={7} className="py-10 text-center text-sm text-gray-500">No active RADIUS sessions found.</td></tr>
                 : users.map((user) => (
                   <tr key={user.id} className="hover:bg-gray-50">
-                    <td className="px-4 py-3"><div className="font-medium text-gray-900">{user.username}</div><div className="text-xs text-gray-500">{user.session_id}</div></td>
+                    <td className="px-4 py-3"><Link to={`/customers/${user.customer_id}/activity`} className="font-medium text-blue-700 hover:underline">{user.username}</Link><div className="text-xs text-gray-500">{user.session_id}</div></td>
                     <td className="px-4 py-3"><div className="text-sm text-gray-800">{user.ip_address || 'No IP reported'}</div><div className="font-mono text-xs text-gray-500">{user.mac_address || 'No MAC reported'}</div></td>
                     <td className="px-4 py-3 text-sm text-gray-700">{user.device_name}</td>
                     <td className="px-4 py-3"><div className="text-sm text-gray-800">{elapsed(user.start_time)}</div><div className="text-xs text-gray-500">Seen {new Date(user.last_seen).toLocaleTimeString()}</div></td>
                     <td className="px-4 py-3 text-sm text-gray-700"><div>{formatBytes(user.input_octets)} up</div><div>{formatBytes(user.output_octets)} down</div></td>
                     <td className="px-4 py-3"><span className={`rounded-full px-2 py-1 text-xs font-medium ${user.customer_status === 'active' ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700'}`}>{user.customer_status}</span></td>
-                    <td className="px-4 py-3"><button onClick={() => void handleDisconnect(user)} disabled={busy === user.id}
-                      className="inline-flex items-center gap-1 rounded-lg bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50">
-                      <Power className="h-3.5 w-3.5" /> {busy === user.id ? 'Disconnecting…' : 'Disconnect'}
-                    </button></td>
+                    <td className="px-4 py-3"><div className="flex flex-wrap gap-2">
+                      <button onClick={() => void handleToggleAccess(user)} disabled={busy === user.id}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${user.customer_status === 'active' ? 'bg-amber-50 text-amber-800 hover:bg-amber-100' : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'}`}>
+                        {busy === user.id ? 'Updating…' : user.customer_status === 'active' ? 'Block account' : 'Unblock'}
+                      </button>
+                      <button onClick={() => void handleDisconnect(user)} disabled={busy === user.id}
+                        className="inline-flex items-center gap-1 rounded-lg bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50">
+                        <Power className="h-3.5 w-3.5" /> Disconnect
+                      </button>
+                    </div></td>
                   </tr>
                 ))}
             </tbody>
