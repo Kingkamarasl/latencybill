@@ -23,9 +23,15 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Apply additive migrations to disposable PostgreSQL
+        run: npm run migrate
+      - name: Verify migration status
+        run: node scripts/migrate.js --status
       - name: Run automation lock tests
         run: npm run test:automation
       - name: Run notification claim tests
         run: npm run test:notification-claims
+      - name: Run PostgreSQL automation integration tests
+        run: npm run test:automation-db
       - name: Run full regression suite
         run: npm test
