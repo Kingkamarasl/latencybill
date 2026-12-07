@@ -4079,8 +4079,9 @@ acctServer.on('message', async (msg, rinfo) => {
     // Sessions are keyed by the router's Acct-Session-Id (the same id the
     // disconnect/CoA endpoints and the expiry cron use).
     if (acctSessionId) {
-      const customerResult = await pool.query('SELECT id FROM customers WHERE username = $1', [username]);
+      const customerResult = await pool.query('SELECT id, network_policy_id FROM customers WHERE username = $1', [username]);
       const customerId = customerResult.rows.length > 0 ? customerResult.rows[0].id : null;
+      const customerPolicyId = customerResult.rows.length > 0 ? customerResult.rows[0].network_policy_id : null;
 
       if (acctStatusType === 'Start' || acctStatusType === 'Interim-Update') {
         // Upsert: an Interim-Update can arrive after a restart with no Start
@@ -4098,11 +4099,11 @@ acctServer.on('message', async (msg, rinfo) => {
           await pool.query(`
             INSERT INTO sessions (customer_id, device_id, tenant_id, session_id, calling_station_id,
                                   framed_ip_address, nas_ip_address, nas_port,
-                                  input_octets, output_octets, input_packets, output_packets, is_active)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, true)
+                                  input_octets, output_octets, input_packets, output_packets, network_policy_id, is_active)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, true)
           `, [customerId, deviceId, tenantId, acctSessionId, callingStationId,
               framedIp || null, nasIp, nasPort,
-              acctInputOctets, acctOutputOctets, acctInputPackets, acctOutputPackets]);
+              acctInputOctets, acctOutputOctets, acctInputPackets, acctOutputPackets, customerPolicyId]);
         }
       } else if (acctStatusType === 'Stop') {
         const stopped = await pool.query(`
@@ -4119,10 +4120,10 @@ acctServer.on('message', async (msg, rinfo) => {
           await pool.query(`
             INSERT INTO sessions (customer_id, device_id, tenant_id, session_id, calling_station_id,
                                   framed_ip_address, nas_ip_address, nas_port,
-                                  input_octets, output_octets, terminate_cause, is_active, stop_time)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, false, NOW())
+                                  input_octets, output_octets, network_policy_id, terminate_cause, is_active, stop_time)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, false, NOW())
           `, [customerId, deviceId, tenantId, acctSessionId, callingStationId,
-              framedIp || null, nasIp, nasPort, acctInputOctets, acctOutputOctets, acctTerminateCause]);
+              framedIp || null, nasIp, nasPort, acctInputOctets, acctOutputOctets, customerPolicyId, acctTerminateCause]);
         }
       }
     }
