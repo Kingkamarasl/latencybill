@@ -6,7 +6,7 @@
 
 CREATE TABLE IF NOT EXISTS tenant_portal_settings (
     tenant_id           UUID PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
-    enabled             BOOLEAN NOT NULL DEFAULT TRUE,
+    enabled             BOOLEAN NOT NULL DEFAULT FALSE,
     portal_title        VARCHAR(120) NOT NULL DEFAULT 'Wi-Fi access',
     welcome_message     VARCHAR(500) NOT NULL DEFAULT 'Sign in to connect to the internet.',
     logo_url            TEXT,
