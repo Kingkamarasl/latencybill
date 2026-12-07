@@ -455,10 +455,12 @@ app.get('/api/customers', authenticateToken, requireStaff, async (req, res) => {
   try {
     const result = await pool.query(`
       SELECT c.id, c.username, c.email, c.phone, c.status, c.credit_balance,
-             c.mac_address, c.created_at, c.updated_at,
-             p.name AS plan_name, p.speed_download_kbps, p.speed_upload_kbps
+             c.mac_address, c.network_policy_id, c.created_at, c.updated_at,
+             p.name AS plan_name, np.name AS network_policy_name,
+             p.speed_download_kbps, p.speed_upload_kbps
       FROM customers c
-      LEFT JOIN plans p ON c.plan_id = p.id
+      LEFT JOIN plans p ON c.plan_id = p.id AND p.tenant_id = c.tenant_id
+      LEFT JOIN network_access_policies np ON np.id = c.network_policy_id AND np.tenant_id = c.tenant_id
       WHERE c.tenant_id = $1
       ORDER BY c.created_at DESC
     `, [req.tenant.id]);
