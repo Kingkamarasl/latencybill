@@ -14,6 +14,7 @@ const AccountSecurity = lazy(() => import('@/pages/AccountSecurity'));
 const AccountTeam = lazy(() => import('@/pages/AccountTeam'));
 const Dashboard = lazy(() => import('@/pages/Dashboard'));
 const Customers = lazy(() => import('@/pages/Customers'));
+const SubscriberActivity = lazy(() => import('@/pages/SubscriberActivity'));
 const Plans = lazy(() => import('@/pages/Plans'));
 const Devices = lazy(() => import('@/pages/Devices'));
 const RouterMaintenance = lazy(() => import('@/pages/RouterMaintenance'));
@@ -50,6 +51,7 @@ export default function App() {
             <Route path="dashboard" element={<Dashboard />} />
             <Route path="onboarding" element={<Onboarding />} />
             <Route path="customers" element={<Customers />} />
+            <Route path="customers/:id/activity" element={<SubscriberActivity />} />
             <Route path="plans" element={<Plans />} />
             <Route path="devices" element={<Devices />} />
             <Route path="network/maintenance" element={<RouterMaintenance />} />

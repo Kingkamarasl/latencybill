@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import {
-  listCustomers, createCustomer, updateCustomer, disconnectCustomer, coaCustomer,
+  listCustomers, createCustomer, blockCustomer, unblockCustomer, disconnectCustomer, coaCustomer,
 } from '@/lib/api';
 import { type Customer } from '@/lib/types';
 import { Plus, Search, RefreshCw } from 'lucide-react';
@@ -38,12 +39,23 @@ export default function Customers() {
     }
   };
 
-  const handleStatusChange = async (id: string, status: string) => {
+  const handleBlock = async (id: string) => {
+    if (!confirm('Block this subscriber and disconnect all active sessions?')) return;
     try {
-      await updateCustomer(id, { status });
+      await blockCustomer(id, 'Blocked by staff');
       loadCustomers();
     } catch (err: any) {
-      alert(err.response?.data?.error || 'Failed to update');
+      alert(err.response?.data?.error || 'Failed to block subscriber');
+    }
+  };
+
+  const handleUnblock = async (id: string) => {
+    if (!confirm('Unblock this subscriber? Billing and expiry checks will still apply.')) return;
+    try {
+      await unblockCustomer(id);
+      loadCustomers();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to unblock subscriber');
     }
   };
 
@@ -201,12 +213,15 @@ export default function Customers() {
                   <td className="px-6 py-4 text-gray-600">{c.plan_name || '—'}</td>
                   <td className="px-6 py-4 text-gray-600">${c.credit_balance.toFixed(2)}</td>
                   <td className="px-6 py-4 flex gap-2">
-                    <button
-                      onClick={() => handleStatusChange(c.id, c.status === 'active' ? 'suspended' : 'active')}
-                      className="px-3 py-1 text-xs rounded bg-gray-100 text-gray-700 hover:bg-gray-200"
-                    >
-                      {c.status === 'active' ? 'Suspend' : 'Activate'}
-                    </button>
+                    {c.status === 'active' ? (
+                      <button onClick={() => handleBlock(c.id)}
+                        className="px-3 py-1 text-xs rounded bg-amber-50 text-amber-700 hover:bg-amber-100">Block</button>
+                    ) : c.status === 'suspended' ? (
+                      <button onClick={() => handleUnblock(c.id)}
+                        className="px-3 py-1 text-xs rounded bg-emerald-50 text-emerald-700 hover:bg-emerald-100">Unblock</button>
+                    ) : null}
+                    <Link to={`/customers/${c.id}/activity`}
+                      className="px-3 py-1 text-xs rounded bg-blue-50 text-blue-700 hover:bg-blue-100">Activity</Link>
                     <button
                       onClick={() => handleDisconnect(c.id)}
                       className="px-3 py-1 text-xs rounded bg-red-50 text-red-600 hover:bg-red-100"
