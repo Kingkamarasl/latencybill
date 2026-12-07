@@ -2935,7 +2935,7 @@ app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('adm
       if (!['string', 'number', 'boolean'].includes(typeof value)) return res.status(400).json({ error: `Attribute '${key}' must be a scalar value` });
       safeParameters[`attr_${key}`] = String(value).slice(0, 500);
     }
-    if (['set', 'remove'].includes(op) && (!id || !/^\\*[0-9A-Fa-f]+$/.test(String(id)))) {
+    if (['set', 'remove'].includes(op) && (!id || !/^\*[0-9A-Fa-f]+$/.test(String(id)))) {
       return res.status(400).json({ error: 'Valid RouterOS item id is required for set/remove' });
     }
     // Reuse the service's validation for allowlisted keys, control characters and length limits.
