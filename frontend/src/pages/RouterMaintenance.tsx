@@ -119,14 +119,14 @@ export default function RouterMaintenance() {
   }
 
   async function approveWindow(id: string) {
-    if (!confirm('Approve this maintenance window? Approval does not execute router commands yet.')) return;
+    if (!confirm('Approve this maintenance window? Approved tasks may execute automatically when the window starts.')) return;
     setWindowBusyId(id);
     setWindowError('');
     setWindowSuccess('');
     try {
       await approveRouterMaintenanceWindow(id);
       await loadMaintenanceWindows();
-      setWindowSuccess('Administrator approval recorded. Router execution remains disabled until the execution worker is implemented and enabled.');
+      setWindowSuccess('Administrator approval recorded. Tasks are eligible for scheduled execution when the maintenance scheduler and automation worker are running.');
     } catch (err: any) {
       setWindowError(err.response?.data?.error || 'Could not approve maintenance plan.');
     } finally {
@@ -283,7 +283,7 @@ export default function RouterMaintenance() {
                         {new Date(window.starts_at).toLocaleString()} – {new Date(window.ends_at).toLocaleString()} · {window.timezone}
                       </div>
                       <div className="mt-1 text-xs text-gray-600">
-                        {window.tasks.map((task) => `${task.deviceName || task.deviceId}: ${task.taskType.replaceAll('_', ' ')}`).join(' · ')}
+                        {window.tasks.map((task) => `${task.deviceName || task.deviceId}: ${task.taskType.replaceAll('_', ' ')}${task.executionStatus && task.executionStatus !== 'not_scheduled' ? ' [' + task.executionStatus.replaceAll('_', ' ') + ']' : ''}`).join(' · ')}
                       </div>
                       {window.notes && <div className="mt-1 text-xs text-gray-500">{window.notes}</div>}
                     </div>
