@@ -1621,22 +1621,30 @@ app.post('/api/vouchers/batches/:batchId/action', authenticateToken, requireRole
 // List vouchers
 app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
   try {
-    const { status, batchId, planId } = req.query;
+    const { status, batchId, planId, search } = req.query;
+    const allowedStatuses = new Set(['unused', 'disabled', 'redeemed', 'expired']);
+    if (status && !allowedStatuses.has(String(status))) {
+      return res.status(400).json({ error: 'Invalid voucher status filter' });
+    }
     let query = `
       SELECT v.*, p.name AS plan_name, p.speed_download_kbps, p.speed_upload_kbps,
              c.username AS redeemed_by_username
       FROM vouchers v
-      LEFT JOIN plans p ON v.plan_id = p.id
-      LEFT JOIN customers c ON v.redeemed_by = c.id
+      LEFT JOIN plans p ON v.plan_id = p.id AND p.tenant_id = v.tenant_id
+      LEFT JOIN customers c ON v.redeemed_by = c.id AND c.tenant_id = v.tenant_id
       WHERE v.tenant_id = $1
     `;
     const params = [req.tenant.id];
     const conditions = [];
-    if (status) { conditions.push(`v.status = $${params.length + 1}`); params.push(status); }
-    if (batchId) { conditions.push(`v.batch_id = $${params.length + 1}`); params.push(batchId); }
-    if (planId) { conditions.push(`v.plan_id = $${params.length + 1}`); params.push(planId); }
+    if (status) { conditions.push(`v.status = ${params.length + 1}`); params.push(String(status)); }
+    if (batchId) { conditions.push(`v.batch_id = ${params.length + 1}`); params.push(String(batchId).slice(0, 100)); }
+    if (planId) { conditions.push(`v.plan_id = ${params.length + 1}`); params.push(String(planId)); }
+    if (search) {
+      conditions.push(`(v.code ILIKE ${params.length + 1} OR COALESCE(v.batch_id, '') ILIKE ${params.length + 1} OR COALESCE(c.username, '') ILIKE ${params.length + 1})`);
+      params.push('%' + String(search).slice(0, 80) + '%');
+    }
     if (conditions.length > 0) query += ' AND ' + conditions.join(' AND ');
-    query += ' ORDER BY v.created_at DESC';
+    query += ' ORDER BY v.created_at DESC LIMIT 5000';
     const result = await pool.query(query, params);
     res.json(result.rows);
   } catch (err) {
