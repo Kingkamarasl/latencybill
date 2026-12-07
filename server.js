@@ -118,7 +118,10 @@ const platformPaymentIntegrations = new PlatformPaymentIntegrations(pool);
 let paymentGatewayCache = null;
 
 async function resolvePaymentGateway() {
-  const central = await platformPaymentIntegrations.runtimeConfig('stripe');
+  const centralRow = await platformPaymentIntegrations.get('stripe');
+  const central = centralRow && centralRow.enabled
+    ? await platformPaymentIntegrations.runtimeConfig('stripe')
+    : null;
   if (central) {
     const cacheKey = `central-stripe:${central.updatedAt}`;
     if (paymentGatewayCache && paymentGatewayCache.key === cacheKey) return paymentGatewayCache.gateway;
@@ -130,6 +133,12 @@ async function resolvePaymentGateway() {
     if (!gateway.stripe) throw new Error('Stripe SDK is not installed on this server');
     paymentGatewayCache = { key: cacheKey, gateway };
     return gateway;
+  }
+
+  // Once Platform Admin has a Stripe record, disabling it is authoritative:
+  // legacy environment credentials must not silently reactivate the provider.
+  if (centralRow && !centralRow.enabled && PAYMENT_PROVIDER === 'stripe') {
+    throw new Error('Stripe is disabled in Platform Admin; legacy environment fallback is suppressed');
   }
 
   if (PAYMENT_PROVIDER === 'stripe') {
