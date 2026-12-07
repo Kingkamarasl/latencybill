@@ -1,11 +1,13 @@
 import { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
-  listCustomers, createCustomer, updateCustomer, disconnectCustomer, coaCustomer,
+  listCustomers, createCustomer, setCustomerAccess, disconnectCustomer, coaCustomer,
 } from '@/lib/api';
 import { type Customer } from '@/lib/types';
 import { Plus, Search, RefreshCw } from 'lucide-react';
 
 export default function Customers() {
+  const navigate = useNavigate();
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
@@ -39,11 +41,18 @@ export default function Customers() {
   };
 
   const handleStatusChange = async (id: string, status: string) => {
+    const blocked = status !== 'active';
+    if (!confirm(blocked
+      ? 'Block this customer and disconnect all currently active sessions?'
+      : 'Unblock this customer? They will be able to reconnect.')) return;
     try {
-      await updateCustomer(id, { status });
-      loadCustomers();
+      const result = await setCustomerAccess(id, blocked, blocked ? 'Blocked by staff from customer management' : 'Unblocked by staff');
+      if (blocked && result.data.sessionsFailed > 0) {
+        alert(`Customer blocked. ${result.data.sessionsDisconnected} session(s) disconnected; ${result.data.sessionsFailed} still need router acknowledgement.`);
+      }
+      await loadCustomers();
     } catch (err: any) {
-      alert(err.response?.data?.error || 'Failed to update');
+      alert(err.response?.data?.error || 'Failed to update customer access');
     }
   };
 
@@ -206,6 +215,12 @@ export default function Customers() {
                       className="px-3 py-1 text-xs rounded bg-gray-100 text-gray-700 hover:bg-gray-200"
                     >
                       {c.status === 'active' ? 'Suspend' : 'Activate'}
+                    </button>
+                    <button
+                      onClick={() => navigate(`/customers/${c.id}/activity`)}
+                      className="px-3 py-1 text-xs rounded bg-blue-50 text-blue-700 hover:bg-blue-100"
+                    >
+                      Activity
                     </button>
                     <button
                       onClick={() => handleDisconnect(c.id)}
