@@ -383,6 +383,11 @@ export interface RouterFirmwareInventoryItem {
   installedVersion?: string | null;
   latestVersion?: string | null;
   channel?: string | null;
+  architecture?: string | null;
+  boardName?: string | null;
+  routerboardCurrentFirmware?: string | null;
+  routerboardUpgradeFirmware?: string | null;
+  routerboardFirmwareUpdateAvailable?: boolean | null;
   updateAvailable?: boolean | null;
   message?: string | null;
   error?: string | null;
