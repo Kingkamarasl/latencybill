@@ -1,0 +1,113 @@
+/**
+ * Platform Admin — automation operations console.
+ *
+ * Read-only job observability. Access is restricted to the separate platform
+ * staff realm and the existing jobs.view RBAC permission. Tenant operators
+ * never reach this cross-tenant API.
+ */
+const express = require('express');
+const { makePlatformGuards } = require('./guards');
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const STATUSES = new Set(['queued', 'running', 'succeeded', 'failed', 'skipped']);
+
+function safeError(value) {
+  if (!value) return null;
+  return String(value)
+    .replace(/(authorization\s*[:=]\s*bearer\s+)\S+/ig, '$1[redacted]')
+    .replace(/((?:password|secret|token|api[_-]?key|client[_-]?secret)\s*[:=]\s*)[^\s,;]+/ig, '$1[redacted]')
+    .slice(0, 2000);
+}
+
+function registerPlatformAutomationRoutes(router, { pool, auditService, guards }) {
+  const { requireStaffSession, requirePerm } = guards;
+  const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+  router.get('/automation/summary', requireStaffSession, requirePerm('jobs.view'), wrap(async (_req, res) => {
+    const [totals, recentFailures, byJob] = await Promise.all([
+      pool.query(`
+        SELECT
+          COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours')::int AS runs_24h,
+          COUNT(*) FILTER (WHERE status = 'running')::int AS running,
+          COUNT(*) FILTER (WHERE status = 'queued')::int AS queued,
+          COUNT(*) FILTER (WHERE status = 'failed' AND created_at >= NOW() - INTERVAL '24 hours')::int AS failed_24h,
+          COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_total,
+          MAX(created_at) AS last_run_at
+        FROM automation_job_runs
+      `),
+      pool.query(`
+        SELECT id, job_key, scope_key, status, error_message, created_at, finished_at
+        FROM automation_job_runs
+        WHERE status = 'failed'
+        ORDER BY created_at DESC
+        LIMIT 5
+      `),
+      pool.query(`
+        SELECT job_key,
+          COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours')::int AS runs_24h,
+          COUNT(*) FILTER (WHERE status = 'failed' AND created_at >= NOW() - INTERVAL '24 hours')::int AS failed_24h,
+          MAX(created_at) AS last_run_at
+        FROM automation_job_runs
+        GROUP BY job_key
+        ORDER BY job_key
+      `)
+    ]);
+
+    res.json({
+      metrics: totals.rows[0],
+      recentFailures: recentFailures.rows.map((row) => ({ ...row, error_message: safeError(row.error_message) })),
+      byJob: byJob.rows
+    });
+  }));
+
+  router.get('/automation/jobs', requireStaffSession, requirePerm('jobs.view'), wrap(async (req, res) => {
+    const status = req.query.status ? String(req.query.status) : null;
+    const jobKey = req.query.jobKey ? String(req.query.jobKey).trim() : null;
+    const tenantId = req.query.tenantId ? String(req.query.tenantId).trim() : null;
+    const limitRaw = req.query.limit === undefined ? 25 : Number(req.query.limit);
+    const cursor = req.query.cursor === undefined ? null : String(req.query.cursor);
+
+    if (status && !STATUSES.has(status)) return res.status(400).json({ error: 'Invalid job status filter' });
+    if (jobKey && !/^[a-z0-9_.-]{1,100}$/i.test(jobKey)) return res.status(400).json({ error: 'Invalid job key filter' });
+    if (tenantId && !UUID_RE.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant ID filter' });
+    if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 100) return res.status(400).json({ error: 'limit must be between 1 and 100' });
+    if (cursor && !/^\d{1,20}$/.test(cursor)) return res.status(400).json({ error: 'Invalid pagination cursor' });
+
+    const result = await pool.query(`
+      SELECT id, tenant_id, job_key, scope_key, status, attempt_count, max_attempts,
+             idempotency_key, scheduled_at, started_at, finished_at, result,
+             error_message, created_at, updated_at
+      FROM automation_job_runs
+      WHERE ($1::text IS NULL OR status = $1)
+        AND ($2::text IS NULL OR job_key = $2)
+        AND ($3::uuid IS NULL OR tenant_id = $3)
+        AND ($4::bigint IS NULL OR id < $4)
+      ORDER BY id DESC
+      LIMIT $5
+    `, [status, jobKey, tenantId, cursor, limitRaw + 1]);
+
+    const hasMore = result.rows.length > limitRaw;
+    const rows = result.rows.slice(0, limitRaw);
+    const jobs = rows.map((row) => ({ ...row, error_message: safeError(row.error_message) }));
+    res.json({ jobs, nextCursor: hasMore && jobs.length ? String(jobs[jobs.length - 1].id) : null });
+  }));
+
+  router.get('/automation/jobs/:id', requireStaffSession, requirePerm('jobs.view'), wrap(async (req, res) => {
+    if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: 'Invalid job run ID' });
+    const result = await pool.query(`
+      SELECT id, tenant_id, job_key, scope_key, status, attempt_count, max_attempts,
+             idempotency_key, scheduled_at, started_at, finished_at, result,
+             error_message, created_at, updated_at
+      FROM automation_job_runs
+      WHERE id = $1
+      LIMIT 1
+    `, [req.params.id]);
+    if (!result.rows.length) return res.status(404).json({ error: 'Automation run not found' });
+    const job = { ...result.rows[0], error_message: safeError(result.rows[0].error_message) };
+    res.json({ job });
+  }));
+
+  return router;
+}
+
+module.exports = { registerPlatformAutomationRoutes, safeError };
