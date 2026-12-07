@@ -125,7 +125,7 @@ async function processJob(job) {
       result = await verifyRouterRecovery(pool, job);
     } else if (job.job_key === 'router_maintenance_task') {
       if (lostLease()) throw new Error('Worker lease was lost before maintenance task execution');
-      result = await runMaintenanceTask(pool, job);
+      result = await runMaintenanceTask(pool, job, { leaseLost: () => lostLease });
     } else {
       throw new Error(`No registered handler for job type: ${job.job_key}`);
     }
