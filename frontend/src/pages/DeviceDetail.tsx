@@ -497,10 +497,10 @@ export default function DeviceDetailPage() {
                         </div>
                       )}
                       {operation.action === 'configMutation' && Boolean(operation.result_summary?.preChangeBackupId) && (
-                        <div className="text-xs text-blue-700">Pre-change backup: {String(operation.result_summary.preChangeBackupId)}</div>
+                        <div className="text-xs text-blue-700">Pre-change backup: {String(operation.result_summary?.preChangeBackupId)}</div>
                       )}
                       {operation.action === 'configMutation' && Boolean(operation.result_summary?.revertJobId) && (
-                        <div className="text-xs text-blue-700">Automatic rollback job: {String(operation.result_summary.revertJobId)}</div>
+                        <div className="text-xs text-blue-700">Automatic rollback job: {String(operation.result_summary?.revertJobId)}</div>
                       )}
                       {operation.error_message && <div className="text-xs text-red-600">{operation.error_message}</div>}
                       {operation.verification_message && <div className="text-xs text-gray-500">{operation.verification_message}</div>}
