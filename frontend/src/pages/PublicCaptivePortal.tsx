@@ -30,6 +30,15 @@ export default function PublicCaptivePortal() {
     () => safeRouterUrl(searchParams.get('link-orig'), window.location.origin),
     [searchParams]
   );
+  const trustedLoginUrl = useMemo(() => {
+    if (!routerLoginUrl || !config) return null;
+    try {
+      const origin = new URL(routerLoginUrl).origin;
+      return (config.allowedLoginOrigins || []).includes(origin) ? routerLoginUrl : null;
+    } catch {
+      return null;
+    }
+  }, [routerLoginUrl, config]);
   const routerError = searchParams.get('error');
   const initialUsername = searchParams.get('username') || '';
   const hasChapChallenge = Boolean(searchParams.get('chap-id') || searchParams.get('chap-challenge'));
@@ -70,12 +79,16 @@ export default function PublicCaptivePortal() {
           <div className="mx-6 mb-6 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
             This page was opened without a valid MikroTik hotspot login address. Connect to the Wi-Fi network again or contact the network administrator.
           </div>
+        ) : !trustedLoginUrl ? (
+          <div className="mx-6 mb-6 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+            This router login address has not been approved by the network administrator. For your security, credentials will not be submitted. Contact the network administrator.
+          </div>
         ) : hasChapChallenge ? (
           <div className="mx-6 mb-6 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
             This hotspot is requesting CHAP authentication. Configure the MikroTik hotspot profile for HTTPS/PAP login for this hosted portal, then reconnect.
           </div>
         ) : (
-          <form method="post" action={routerLoginUrl} className="space-y-4 px-7 pb-7">
+          <form method="post" action={trustedLoginUrl} className="space-y-4 px-7 pb-7">
             {routerError && <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{routerError}</div>}
             <input type="hidden" name="dst" value={destinationUrl || ''} />
             <input type="hidden" name="popup" value="true" />
@@ -102,7 +115,6 @@ export default function PublicCaptivePortal() {
               Connect to Wi-Fi
             </button>
             {config.termsText && <details className="rounded-lg bg-gray-50 p-3 text-xs text-gray-600"><summary className="cursor-pointer font-semibold">Read network terms</summary><p className="mt-2 whitespace-pre-wrap">{config.termsText}</p></details>}
-            {routerLoginUrl.startsWith('http:') && <p className="text-center text-[11px] text-amber-700">The router login endpoint is using HTTP. Configure HTTPS on the MikroTik hotspot for encrypted credential submission.</p>}
           </form>
         )}
 
