@@ -47,10 +47,12 @@ function makePool() {
   const pool = makePool();
   const service = new PlatformPaymentIntegrations(pool);
 
+  delete process.env.CREDS_ENC_KEY;
   await assert.rejects(
     () => service.save('stripe', { secretKey: 'sk_test_123', webhookSecret: 'whsec_123', enabled: true }, 'staff-1'),
-    /Unsupported|must be configured/
+    /CREDS_ENC_KEY must be configured/
   );
+  process.env.CREDS_ENC_KEY = 'a'.repeat(64);
   // A 64-character encryption key is required; use valid test secrets below.
   const saved = await service.save('stripe', {
     secretKey: 'sk_test_example_123456789',
