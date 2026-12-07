@@ -1192,7 +1192,7 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
 
     // Invoice must exist in this tenant; lock it while we record the payment
     const invoiceResult = await client.query(
-      'SELECT id, customer_id, amount, status FROM invoices WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+      'SELECT id, customer_id, amount, currency, status FROM invoices WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
       [invoiceId, req.tenant.id]
     );
     if (invoiceResult.rows.length === 0) {
@@ -1200,9 +1200,25 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
       return res.status(404).json({ error: 'Invoice not found' });
     }
     const invoice = invoiceResult.rows[0];
-    if (invoice.status === 'paid') {
+    if (invoice.status === 'paid' || invoice.status === 'void') {
       await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'Invoice already paid' });
+      return res.status(409).json({ error: invoice.status === 'paid' ? 'Invoice already paid' : 'Invoice is void' });
+    }
+
+    const invoiceCurrency = String(invoice.currency || PAYMENT_CURRENCY).toUpperCase();
+    const paymentCurrency = String(currency || invoiceCurrency).toUpperCase();
+    if (paymentCurrency !== invoiceCurrency) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Payment currency must match the invoice currency' });
+    }
+    const priorTotals = await client.query(
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND tenant_id = $2 AND status = 'completed'",
+      [invoiceId, req.tenant.id]
+    );
+    const outstanding = Number((Number(invoice.amount) - Number(priorTotals.rows[0].paid || 0)).toFixed(2));
+    if (outstanding <= 0 || numericAmount > outstanding) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Payment amount exceeds the outstanding invoice balance' });
     }
 
     // A supplied reference doubles as the idempotency key (UNIQUE): replaying
@@ -1215,7 +1231,7 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
         INSERT INTO payments (invoice_id, customer_id, amount, currency, method, provider, reference, idempotency_key, status, tenant_id)
         VALUES ($1, $2, $3, $4, $5, 'manual', $6, $7, 'completed', $8)
         RETURNING *
-      `, [invoiceId, invoice.customer_id, numericAmount, currency || PAYMENT_CURRENCY, method, reference || null, idempotencyKey, req.tenant.id]);
+      `, [invoiceId, invoice.customer_id, numericAmount, invoiceCurrency, method, reference || null, idempotencyKey, req.tenant.id]);
       payment = result.rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
@@ -1226,15 +1242,15 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
     // Mark paid once completed payments cover the invoice total (supports
     // partial payments), then activate the customer.
     const totals = await client.query(
-      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND status = 'completed'",
-      [invoiceId]
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND tenant_id = $2 AND status = 'completed'",
+      [invoiceId, req.tenant.id]
     );
     const paidTotal = parseFloat(totals.rows[0].paid);
     const fullyPaid = paidTotal >= parseFloat(invoice.amount);
 
     if (fullyPaid) {
-      await client.query("UPDATE invoices SET status = 'paid', paid_date = NOW() WHERE id = $1", [invoiceId]);
-      await client.query("UPDATE customers SET status = 'active', updated_at = NOW() WHERE id = $1", [invoice.customer_id]);
+      await client.query("UPDATE invoices SET status = 'paid', paid_date = NOW() WHERE id = $1 AND tenant_id = $2", [invoiceId, req.tenant.id]);
+      await client.query("UPDATE customers SET status = 'active', updated_at = NOW() WHERE id = $1 AND tenant_id = $2", [invoice.customer_id, req.tenant.id]);
     }
 
     await client.query('COMMIT');
@@ -1327,6 +1343,16 @@ async function completeWebhookPayment({ provider, invoiceId, customerId, amount,
       await client.query('COMMIT');
       return { ok: true, duplicate: true, invoicePaid: invoice.status === 'paid' };
     }
+    const paidBefore = await client.query(
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND tenant_id = $2 AND status = 'completed'",
+      [invoiceId, invoice.tenant_id]
+    );
+    const outstandingBefore = Number((Number(invoice.amount) - Number(paidBefore.rows[0].paid || 0)).toFixed(2));
+    if (outstandingBefore <= 0 || Number(pending.amount) > outstandingBefore) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'Invoice balance was already settled or the pending amount now exceeds the balance' };
+    }
+
     if (pending.status !== 'pending' ||
         String(pending.customer_id) !== String(customerId) ||
         String(pending.tenant_id) !== String(invoice.tenant_id) ||
