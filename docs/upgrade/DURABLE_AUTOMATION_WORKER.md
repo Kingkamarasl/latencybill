@@ -20,11 +20,13 @@ Do not register payment capture, refunds, external provisioning, or other irreve
 
 After migration 010 has been rehearsed and applied to the target database:
 
-1. Run one long-lived worker service: `npm run automation:worker`.
-2. Run the scheduler from cron every five minutes: `*/5 * * * * cd /app && npm run automation:schedule`.
-3. The scheduler uses a UTC-hour idempotency key, so repeated scheduler invocations enqueue at most one platform-wide expiry cycle per hour.
-4. Monitor worker process health, database connectivity, queued age, failed attempts and dead-letter count.
-5. Keep the legacy direct cron disabled once the queue scheduler is active. The advisory lock prevents overlap, but running both schedulers wastes capacity and causes avoidable retries.
+1. Rehearse and apply migration 010 before deploying application code that reads the queue tables.
+2. Deploy the worker service, but do not enable the queue scheduler yet.
+3. Disable the legacy direct expiry cron so it cannot contend for the expiry-cycle advisory lock.
+4. Start one long-lived worker service: `npm run automation:worker`.
+5. Run the scheduler from cron every five minutes: `*/5 * * * * cd /app && npm run automation:schedule`.
+6. The scheduler uses a UTC-hour idempotency key and checks for an existing queued/running expiry job, preventing duplicate and overlapping hourly cycles.
+7. Monitor worker process health, database connectivity, queued age, failed attempts and dead-letter count.
 
 Worker configuration (optional):
 - `AUTOMATION_WORKER_ID`: stable operator-readable worker name; defaults to a process-specific ID.
