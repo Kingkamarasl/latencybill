@@ -473,7 +473,7 @@ export default function DeviceDetailPage() {
               <button onClick={loadOperations} className="text-xs text-blue-700 hover:underline">Refresh history</button>
             </div>
             {operations.length === 0 ? (
-              <p className="text-sm text-gray-400 py-2">No recorded router maintenance actions yet.</p>
+              <p className="text-sm text-gray-400 py-2">No recorded router operations yet.</p>
             ) : (
               <div className="divide-y divide-gray-100">
                 {operations.slice(0, 20).map(operation => (
