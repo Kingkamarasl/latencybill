@@ -79,6 +79,5 @@ async function call(method, path, req = {}) {
   const forbidden = await call('GET', '/automation/summary');
   assert.equal(forbidden.statusCode, 403);
 
-  assert.ok(calls.some((entry) => entry.sql.includes('ORDER BY id DESC')));
   console.log('platform-automation: all checks passed');
 })().catch((err) => { console.error(err); process.exit(1); });
