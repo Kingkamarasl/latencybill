@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - "upgrade/**"
+      - "feature/**"
   pull_request:
     branches:
       - main
