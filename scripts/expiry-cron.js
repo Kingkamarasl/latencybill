@@ -292,7 +292,30 @@ async function suspendExpired(now) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Overdue invoices
+// 5. Voucher expiry
+// ---------------------------------------------------------------------------
+async function expireVouchers(now) {
+  const params = [now];
+  let tenantFilter = '';
+  if (TENANT_ID) {
+    tenantFilter = ' AND tenant_id = $2';
+    params.push(TENANT_ID);
+  }
+  const result = await pool.query(`
+    UPDATE vouchers
+    SET status = 'expired'
+    WHERE status IN ('unused', 'disabled')
+      AND expires_at IS NOT NULL
+      AND expires_at <= $1
+      ${tenantFilter}
+    RETURNING id
+  `, params);
+  if (result.rowCount > 0) console.log(`⌛ Expired ${result.rowCount} voucher(s)`);
+  return result.rowCount;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Overdue invoices
 // ---------------------------------------------------------------------------
 async function markOverdue(now) {
   const params = [now];
