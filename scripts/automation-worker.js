@@ -27,6 +27,12 @@ let stopping = false;
 let activeChild = null;
 
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+function safeDiagnostic(value) {
+  return String(value || '')
+    .replace(/\\bBearer\\s+\\S+/ig, 'Bearer [redacted]')
+    .replace(/([\"']?(?:password|secret|token|api[_-]?key|client[_-]?secret)[\"']?\\s*[:=]\\s*[\"']?)[^\"'\\s,;}]+([\"']?)/ig, '$1[redacted]$2')
+    .slice(0, 2000);
+}
 
 function runExpiryCron(job, runId, leaseLost) {
   const validated = validateJob(job.job_key, job.payload, job.tenant_id);
@@ -144,7 +150,7 @@ async function main() {
       console.log(`Claimed ${job.job_key} ${job.id} attempt ${job.attempt_count}/${job.max_attempts}`);
       await processJob(job);
     } catch (err) {
-      console.error('Automation worker cycle failed:', err.message);
+      console.error('Automation worker cycle failed:', safeDiagnostic(err.message));
       if (!stopping) await sleep(IDLE_POLL_MS);
     }
   }
