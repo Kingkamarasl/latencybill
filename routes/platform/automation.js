@@ -66,6 +66,8 @@ function registerPlatformAutomationRoutes(router, { pool, auditService, guards }
     const tenantId = req.query.tenantId ? String(req.query.tenantId).trim() : null;
     const limitRaw = req.query.limit === undefined ? 25 : Number(req.query.limit);
     const cursor = req.query.cursor === undefined ? null : String(req.query.cursor);
+    let cursorCreatedAt = null;
+    let cursorId = null;
 
     if (status && !STATUSES.has(status)) return res.status(400).json({ error: 'Invalid job status filter' });
     if (jobKey && !/^[a-z0-9_.-]{1,100}$/i.test(jobKey)) return res.status(400).json({ error: 'Invalid job key filter' });
@@ -81,15 +83,19 @@ function registerPlatformAutomationRoutes(router, { pool, auditService, guards }
       WHERE ($1::text IS NULL OR status = $1)
         AND ($2::text IS NULL OR job_key = $2)
         AND ($3::uuid IS NULL OR tenant_id = $3)
-        AND ($4::uuid IS NULL OR id < $4)
-      ORDER BY id DESC
-      LIMIT $5
-    `, [status, jobKey, tenantId, cursor, limitRaw + 1]);
+        AND ($4::timestamptz IS NULL OR (created_at, id) < ($4::timestamptz, $5::uuid))
+      ORDER BY created_at DESC, id DESC
+      LIMIT $6
+    `, [status, jobKey, tenantId, cursorCreatedAt, cursorId, limitRaw + 1]);
 
     const hasMore = result.rows.length > limitRaw;
     const rows = result.rows.slice(0, limitRaw);
     const jobs = rows.map((row) => ({ ...row, error_message: safeError(row.error_message) }));
-    res.json({ jobs, nextCursor: hasMore && jobs.length ? String(jobs[jobs.length - 1].id) : null });
+    const last = jobs[jobs.length - 1];
+    const nextCursor = hasMore && last
+      ? Buffer.from(`${new Date(last.created_at).toISOString()}|${last.id}`).toString('base64url')
+      : null;
+    res.json({ jobs, nextCursor });
   }));
 
   router.get('/automation/jobs/:id', requireStaffSession, requirePerm('jobs.view'), wrap(async (req, res) => {
