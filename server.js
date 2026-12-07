@@ -1608,6 +1608,15 @@ app.post('/api/vouchers/redeem', authenticateToken, requireRole('customer'), asy
 // CAPTIVE PORTAL — public tenant branding and authenticated settings
 // ===========================================================================
 const { validateCaptivePortalSettings } = require('./lib/captive-portal');
+function safePortalImageUrl(value) {
+  if (!value || typeof value !== 'string') return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password ? parsed.toString() : null;
+  } catch (_) {
+    return null;
+  }
+}
 
 app.get('/api/portal/:subdomain/config', async (req, res) => {
   try {
@@ -1673,7 +1682,7 @@ app.get('/api/portal/settings', authenticateToken, requireStaff, async (req, res
     const row = result.rows[0];
     return res.json({
       enabled: row.enabled, title: row.portal_title, welcomeMessage: row.welcome_message,
-      logoUrl: row.logo_url, backgroundUrl: row.background_url,
+      logoUrl: safePortalImageUrl(row.logo_url), backgroundUrl: safePortalImageUrl(row.background_url),
       primaryColor: /^#[0-9A-Fa-f]{6}$/.test(row.primary_color || '') ? row.primary_color : '#2563EB',
       termsText: row.terms_text || '', supportContact: row.support_contact || '',
       allowedLoginOrigins: row.allowed_login_origins || [],
