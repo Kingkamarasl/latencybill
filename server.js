@@ -306,7 +306,7 @@ const platformTenantsService = new PlatformTenantsService({
 const rbacService = new RbacService(pool);
 app.use('/api/platform', createPlatformAdminRouter({
   authService: platformAuthService, rbac: rbacService, featureFlags,
-  config: platformConfig, auditService: platformAuditService,
+  config: platformConfig, pool, auditService: platformAuditService,
   tenantsService: platformTenantsService
 }));
 console.log('🛡️ Platform Admin (staff realm + RBAC + audit + tenants): mounted (flag: platform_admin)');

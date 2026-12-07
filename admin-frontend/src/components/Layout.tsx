@@ -49,6 +49,7 @@ export default function Layout() {
         <NavLink to="/staff">Staff</NavLink>
         <NavLink to="/roles">Roles</NavLink>
         {me?.permissions.includes('audit.view') && <NavLink to="/audit">Audit</NavLink>}
+        {me?.permissions.includes('jobs.view') && <NavLink to="/automation">Automation</NavLink>}
         {me?.permissions.includes('fleet.view') && <NavLink to="/devices">Devices</NavLink>}
         {me?.permissions.includes('fleet.view') && <NavLink to="/alerts">Alerts</NavLink>}
         {me?.permissions.includes('support.view') && <NavLink to="/support">Support</NavLink>}

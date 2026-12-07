@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - "upgrade/**"
+      - "feature/**"
   pull_request:
     branches:
       - main
@@ -49,5 +50,9 @@ jobs:
         run: npm run test:notification-claims
       - name: Run PostgreSQL automation integration tests
         run: npm run test:automation-db
+      - name: Build Platform Admin frontend
+        run: |
+          npm ci --prefix admin-frontend
+          npm run build --prefix admin-frontend
       - name: Run full regression suite
         run: npm test

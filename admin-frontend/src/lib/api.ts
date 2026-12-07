@@ -248,3 +248,32 @@ export interface Me {
   roles: { id: string; name: string; is_system: boolean }[];
   permissions: string[];
 }
+
+// --- Automation operations ---------------------------------------------------
+export interface AutomationJob {
+  id: string; tenant_id: string | null; job_key: string; scope_key: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'skipped';
+  attempt_count: number; max_attempts: number; idempotency_key: string;
+  scheduled_at: string; started_at: string | null; finished_at: string | null;
+  result: Record<string, unknown> | null; error_message: string | null;
+  created_at: string; updated_at: string;
+}
+export interface AutomationSummary {
+  metrics: { runs_24h: number; running: number; queued: number; failed_24h: number; failed_total: number; last_run_at: string | null };
+  recentFailures: Pick<AutomationJob, 'id' | 'job_key' | 'scope_key' | 'status' | 'error_message' | 'created_at' | 'finished_at'>[];
+  byJob: { job_key: string; runs_24h: number; failed_24h: number; last_run_at: string | null }[];
+}
+export async function getAutomationSummary(): Promise<AutomationSummary> { return api<AutomationSummary>('/automation/summary'); }
+export async function listAutomationJobs(opts?: { status?: string; jobKey?: string; tenantId?: string; limit?: number; cursor?: string }): Promise<{ jobs: AutomationJob[]; nextCursor: string | null }> {
+  const p = new URLSearchParams();
+  if (opts?.status) p.set('status', opts.status);
+  if (opts?.jobKey) p.set('jobKey', opts.jobKey);
+  if (opts?.tenantId) p.set('tenantId', opts.tenantId);
+  if (opts?.limit) p.set('limit', String(opts.limit));
+  if (opts?.cursor) p.set('cursor', opts.cursor);
+  return api<{ jobs: AutomationJob[]; nextCursor: string | null }>('/automation/jobs?' + p.toString());
+}
+export async function getAutomationJob(id: string): Promise<AutomationJob> {
+  const response = await api<{ job: AutomationJob }>('/automation/jobs/' + encodeURIComponent(id));
+  return response.job;
+}
