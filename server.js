@@ -27,6 +27,7 @@ const bcrypt = require('bcryptjs');
 const { Pool } = require('pg');
 const { v4: uuidv4 } = require('uuid');
 const dgram = require('dgram');
+const net = require('net');
 const path = require('path');
 const radius = require('radius');
 const { sendDisconnectRequest, sendCoARequest, initCoaSocket, closeCoaSocket } = require('./lib/radius-client');
@@ -1606,6 +1607,19 @@ app.post('/api/vouchers/redeem', authenticateToken, requireRole('customer'), asy
 });
 
 // ===========================================================================
+function getDnsSyslogPort() {
+  const value = Number.parseInt(process.env.DNS_SYSLOG_PORT || '5514', 10);
+  return Number.isInteger(value) && value >= 1024 && value <= 65535 ? value : 5514;
+}
+
+function getDnsSyslogAdvertiseHost() {
+  const host = String(process.env.DNS_SYSLOG_ADVERTISE_HOST || '').trim();
+  if (!host || host.length > 253) return null;
+  if (net.isIP(host) === 4) return host;
+  const hostnamePattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$/i;
+  return hostnamePattern.test(host) ? host : null;
+}
+
 // DNS ACTIVITY MONITORING — DNS lookups, not full browsing history
 // ===========================================================================
 app.get('/api/network/dns-settings', authenticateToken, requireStaff, async (req, res) => {
@@ -1619,8 +1633,8 @@ app.get('/api/network/dns-settings', authenticateToken, requireStaff, async (req
       enabled: row.enabled,
       retentionDays: row.retention_days,
       updatedAt: row.updated_at,
-      syslogPort: Number.parseInt(process.env.DNS_SYSLOG_PORT || '5514', 10),
-      syslogAdvertiseHost: process.env.DNS_SYSLOG_ADVERTISE_HOST || null
+      syslogPort: getDnsSyslogPort(),
+      syslogAdvertiseHost: getDnsSyslogAdvertiseHost()
     });
   } catch (err) {
     console.error('DNS settings lookup failed:', err);
@@ -1653,8 +1667,8 @@ app.put('/api/network/dns-settings', authenticateToken, requireRole('admin', 'op
       enabled: result.rows[0].enabled,
       retentionDays: result.rows[0].retention_days,
       updatedAt: result.rows[0].updated_at,
-      syslogPort: Number.parseInt(process.env.DNS_SYSLOG_PORT || '5514', 10),
-      syslogAdvertiseHost: process.env.DNS_SYSLOG_ADVERTISE_HOST || null
+      syslogPort: getDnsSyslogPort(),
+      syslogAdvertiseHost: getDnsSyslogAdvertiseHost()
     });
   } catch (err) {
     console.error('DNS settings update failed:', err);
