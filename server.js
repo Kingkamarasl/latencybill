@@ -1527,6 +1527,92 @@ app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
   }
 });
 
+// Advanced voucher operations (tenant-scoped; never mutate redeemed vouchers).
+function voucherFilterParts(query, params) {
+  const clauses = [];
+  if (query.status) { params.push(String(query.status)); clauses.push(`v.status = ${params.length}`); }
+  if (query.batchId) { params.push(String(query.batchId)); clauses.push(`v.batch_id = ${params.length}`); }
+  if (query.planId) { params.push(String(query.planId)); clauses.push(`v.plan_id = ${params.length}`); }
+  if (query.search) {
+    params.push(`%${String(query.search).trim().slice(0, 100)}%`);
+    clauses.push(`(v.code ILIKE ${params.length} OR COALESCE(v.batch_id, '') ILIKE ${params.length} OR COALESCE(c.username, '') ILIKE ${params.length})`);
+  }
+  if (query.dateFrom) { params.push(query.dateFrom); clauses.push(`v.created_at >= ${params.length}::date`); }
+  if (query.dateTo) { params.push(query.dateTo); clauses.push(`v.created_at < (${params.length}::date + INTERVAL '1 day')`); }
+  return clauses;
+}
+
+app.get('/api/vouchers/batches', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT batch_id, COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE status = 'unused' AND (expires_at IS NULL OR expires_at > NOW()))::int AS available,
+        COUNT(*) FILTER (WHERE status = 'redeemed')::int AS redeemed,
+        COUNT(*) FILTER (WHERE status = 'expired' OR (expires_at IS NOT NULL AND expires_at <= NOW()))::int AS expired,
+        COALESCE(SUM(amount_paid), 0)::numeric AS face_value,
+        MIN(created_at) AS created_at
+      FROM vouchers WHERE tenant_id = $1 AND batch_id IS NOT NULL
+      GROUP BY batch_id ORDER BY MIN(created_at) DESC
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to fetch voucher batches' });
+  }
+});
+
+app.get('/api/vouchers/export.csv', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const params = [req.tenant.id];
+    const clauses = voucherFilterParts(req.query, params);
+    const result = await pool.query(`
+      SELECT v.code, v.batch_id, p.name AS plan_name, v.amount_paid, v.currency,
+        v.status, v.used_count, v.max_uses, v.expires_at, v.created_at,
+        c.username AS redeemed_by
+      FROM vouchers v
+      LEFT JOIN plans p ON p.id = v.plan_id
+      LEFT JOIN customers c ON c.id = v.redeemed_by
+      WHERE v.tenant_id = $1 ${clauses.length ? 'AND ' + clauses.join(' AND ') : ''}
+      ORDER BY v.created_at DESC LIMIT 10000
+    `, params);
+    const cell = (value) => '"' + String(value == null ? '' : value).replace(/"/g, '""') + '"';
+    const rows = [['Code','Batch','Plan','Amount','Currency','Status','Used','Max uses','Expires at','Created at','Redeemed by'],
+      ...result.rows.map(v => [v.code,v.batch_id,v.plan_name,v.amount_paid,v.currency,v.status,v.used_count,v.max_uses,v.expires_at,v.created_at,v.redeemed_by])];
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="latencybill-vouchers.csv"');
+    res.send(rows.map(row => row.map(cell).join(',')).join('\r\n'));
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Failed to export vouchers' });
+  }
+});
+
+app.post('/api/vouchers/bulk-action', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const { ids, action } = req.body || {};
+    if (!Array.isArray(ids) || ids.length < 1 || ids.length > 500 || ids.some(id => typeof id !== 'string')) {
+      return res.status(400).json({ error: 'Select between 1 and 500 vouchers' });
+    }
+    const transitions = {
+      activate: { from: ['disabled'], to: 'unused' },
+      disable: { from: ['unused'], to: 'disabled' },
+      expire: { from: ['unused', 'disabled'], to: 'expired' }
+    };
+    const transition = transitions[action];
+    if (!transition) return res.status(400).json({ error: 'Unsupported bulk action' });
+    const result = await pool.query(`
+      UPDATE vouchers SET status = $1
+      WHERE tenant_id = $2 AND id = ANY($3::uuid[]) AND status = ANY($4::varchar[])
+        AND ( $1 <> 'unused' OR expires_at IS NULL OR expires_at > NOW() )
+      RETURNING id, status
+    `, [transition.to, req.tenant.id, ids, transition.from]);
+    res.json({ action, requested: ids.length, updated: result.rowCount, skipped: ids.length - result.rowCount, vouchers: result.rows });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Bulk voucher operation failed' });
+  }
+});
+
 // Redeem a voucher (customer self-service)
 app.post('/api/vouchers/redeem', authenticateToken, requireRole('customer'), async (req, res) => {
   const client = await pool.connect();
