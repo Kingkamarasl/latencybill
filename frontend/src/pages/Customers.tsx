@@ -212,9 +212,10 @@ export default function Customers() {
                   <td className="px-6 py-4 flex gap-2">
                     <button
                       onClick={() => handleStatusChange(c.id, c.status === 'active' ? 'suspended' : 'active')}
-                      className="px-3 py-1 text-xs rounded bg-gray-100 text-gray-700 hover:bg-gray-200"
+                      disabled={!['active', 'suspended'].includes(c.status)}
+                      className="px-3 py-1 text-xs rounded bg-gray-100 text-gray-700 hover:bg-gray-200 disabled:cursor-not-allowed disabled:opacity-40"
                     >
-                      {c.status === 'active' ? 'Suspend' : 'Activate'}
+                      {c.status === 'active' ? 'Block' : c.status === 'suspended' ? 'Unblock' : 'Renew required'}
                     </button>
                     <button
                       onClick={() => navigate(`/customers/${c.id}/activity`)}
