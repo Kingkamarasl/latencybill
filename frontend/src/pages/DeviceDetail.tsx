@@ -5,7 +5,7 @@ import {
   getConfigSection, mutateConfigSection,
   listBackups, takeBackup, getBackup, diffBackups, restoreBackup,
   listRevertJobs, confirmRevertJob, revertNow, listTerminalSessions,
-  listRouterOperations, recordRouterOperationVerification,
+  listRouterOperations,
 } from '@/lib/api';
 import {
   type DeviceDetail, type DeviceDiscovery, type RouterRecord, type DiscoverySource,
@@ -37,40 +37,6 @@ type RecoveryVerification = {
   message: string;
 };
 
-async function verifyRouterRecovery(deviceId: string): Promise<RecoveryVerification> {
-  const maxAttempts = 18;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    await new Promise(resolve => window.setTimeout(resolve, 8000));
-    try {
-      const response = await runDeviceAction(deviceId, 'systemHealth');
-      const data = response.data as Record<string, unknown>;
-      const resource = data.resource && typeof data.resource === 'object'
-        ? data.resource as Record<string, unknown> : {};
-      const identity = data.identity && typeof data.identity === 'object'
-        ? data.identity as Record<string, unknown> : {};
-      const clock = data.clock && typeof data.clock === 'object'
-        ? data.clock as Record<string, unknown> : {};
-      if (Object.keys(resource).length || Object.keys(identity).length || Object.keys(clock).length) {
-        return {
-          status: 'online',
-          attempts: attempt,
-          version: resource.version ? String(resource.version) : null,
-          uptime: resource.uptime ? String(resource.uptime) : null,
-          message: 'RouterOS API reconnected and returned live system data.'
-        };
-      }
-    } catch {
-      // Expected while the router is rebooting or the API is not yet ready.
-    }
-  }
-  return {
-    status: 'not_verified',
-    attempts: maxAttempts,
-    version: null,
-    uptime: null,
-    message: 'The router did not return live system data within the verification window. The command may have been accepted, but recovery is not confirmed.'
-  };
-}
 
 type Tab = 'overview' | 'discovered' | 'manage' | 'backups' | 'terminal';
 
@@ -180,6 +146,38 @@ export default function DeviceDetailPage() {
     loadOperations();
   }, [loadDetail, loadOperations]);
 
+  // Recovery checks are performed by the durable server-side worker, not by
+  // this browser tab. Poll history only while an operation is awaiting proof.
+  useEffect(() => {
+    if (!operations.some(operation => operation.status === 'dispatched')) return;
+    const timer = window.setInterval(() => { void loadOperations(); }, 15000);
+    return () => window.clearInterval(timer);
+  }, [operations, loadOperations]);
+
+  useEffect(() => {
+    const operationId = actionResult?.data.operationId;
+    if (typeof operationId !== 'string' || !actionResult?.verification) return;
+    const operation = operations.find(item => item.id === operationId);
+    if (!operation) return;
+    const targetStatus = operation.status === 'verified' ? 'online'
+      : operation.status === 'verification_timeout' ? 'not_verified' : 'checking';
+    if (targetStatus === actionResult.verification.status) return;
+    if (targetStatus === 'checking') return;
+    setActionResult(previous => previous ? ({
+      ...previous,
+      verification: {
+        status: targetStatus,
+        attempts: operation.verification_attempts || 0,
+        version: operation.verified_version || null,
+        uptime: operation.verified_uptime || null,
+        message: operation.verification_message || (targetStatus === 'online'
+          ? 'RouterOS API reconnected and returned live system data.'
+          : 'The background worker could not verify recovery. Do not repeat the reboot or upgrade command.')
+      }
+    }) : previous);
+    if (targetStatus === 'online') void loadDetail();
+  }, [operations, actionResult, loadDetail]);
+
   useEffect(() => {
     if (tab === 'discovered' && !discovery) {
       getDeviceDiscovery(id).then(r => setDiscovery(r.data)).catch(e => setError(e.response?.data?.error || 'Discovery failed'));
@@ -230,30 +228,10 @@ export default function DeviceDetailPage() {
           data: res.data,
           verification: {
             status: 'checking', attempts: 0, version: null, uptime: null,
-            message: 'Command accepted. Waiting for the router to reconnect…'
+            message: 'Command accepted. A durable background worker is checking router recovery; verification continues even if you close this page.'
           }
         });
-        const verification = await verifyRouterRecovery(id);
-        setActionResult({ action, data: res.data, verification });
-        const operationId = typeof res.data.operationId === 'string' ? res.data.operationId : null;
-        if (operationId) {
-          try {
-            await recordRouterOperationVerification(id, operationId, {
-              status: verification.status === 'online' ? 'verified' : 'verification_timeout',
-              attempts: verification.attempts,
-              version: verification.version,
-              uptime: verification.uptime,
-              message: verification.message,
-            });
-          } catch {
-            setActionResult({
-              action, data: res.data,
-              verification: { ...verification, message: verification.message + ' Recovery result could not be saved to operation history.' }
-            });
-          }
-        }
         await loadOperations();
-        if (verification.status === 'online') await loadDetail();
       } else {
         setActionResult({ action, data: res.data });
         await loadOperations();
