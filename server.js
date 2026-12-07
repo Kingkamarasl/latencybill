@@ -2603,38 +2603,65 @@ app.get('/api/bandwidth/snapshots', authenticateToken, requireStaff, async (req,
 // COA / DISCONNECT CUSTOMER
 // ===========================================================================
 app.post('/api/customers/:id/disconnect', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid customer ID' });
   try {
-    const customerId = req.params.id;
-
-    // Find active session (tenant-scoped via the customer row)
     const sessionResult = await pool.query(`
-      SELECT s.session_id, s.calling_station_id, s.framed_ip_address,
-             d.ip_address AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
-             c.username AS username
+      SELECT s.id, s.session_id, s.calling_station_id,
+             d.ip_address::text AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
+             c.username
       FROM sessions s
-      JOIN mikrotik_devices d ON s.device_id = d.id
-      JOIN customers c ON s.customer_id = c.id
-      WHERE s.customer_id = $1 AND c.tenant_id = $2 AND s.is_active = true
-    `, [customerId, req.tenant.id]);
+      JOIN mikrotik_devices d ON s.device_id = d.id AND d.tenant_id = s.tenant_id
+      JOIN customers c ON s.customer_id = c.id AND c.tenant_id = s.tenant_id
+      WHERE s.customer_id = $1 AND s.tenant_id = $2 AND s.is_active = true
+      ORDER BY s.start_time ASC
+    `, [req.params.id, req.tenant.id]);
 
-    if (sessionResult.rows.length === 0) {
+    if (!sessionResult.rows.length) {
       return res.status(404).json({ error: 'No active session found' });
     }
 
-    const session = sessionResult.rows[0];
-    session.radius_secret = decryptSecret(session.radius_secret);
-    const success = await sendDisconnectRequest(session);
+    let disconnected = 0;
+    let failed = 0;
+    for (const session of sessionResult.rows) {
+      let success = false;
+      try {
+        success = await sendDisconnectRequest({
+          nas_ip: session.nas_ip,
+          session_id: session.session_id,
+          calling_station_id: session.calling_station_id,
+          username: session.username,
+          radius_secret: decryptSecret(session.radius_secret)
+        });
+      } catch (err) {
+        console.error('Disconnect request failed:', err.message);
+      }
 
-    // Record CoA request
-    await pool.query(`
-      INSERT INTO coa_requests (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
-      VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
-    `, [customerId, session.device_id, session.session_id, success, success ? null : 'Failed to send', req.tenant.id]);
+      await pool.query(`
+        INSERT INTO coa_requests (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
+        VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
+      `, [req.params.id, session.device_id, session.session_id, success,
+        success ? null : 'NAS did not acknowledge the Disconnect-Request', req.tenant.id]);
 
-    // Mark session inactive
-    await pool.query('UPDATE sessions SET is_active = false, stop_time = NOW() WHERE session_id = $1', [session.session_id]);
+      if (success) {
+        await pool.query(`
+          UPDATE sessions
+          SET is_active = false, stop_time = COALESCE(stop_time, NOW()),
+              terminate_cause = 'Admin-Reset', updated_at = NOW()
+          WHERE id = $1 AND customer_id = $2 AND tenant_id = $3 AND is_active = true
+        `, [session.id, req.params.id, req.tenant.id]);
+        disconnected++;
+      } else {
+        failed++;
+      }
+    }
 
-    res.json({ success, message: success ? 'Disconnect sent' : 'Disconnect failed' });
+    res.json({
+      success: failed === 0,
+      sessionsAttempted: sessionResult.rows.length,
+      sessionsDisconnected: disconnected,
+      sessionsFailed: failed,
+      message: failed ? 'Some sessions did not acknowledge disconnect; they remain marked active' : 'All active sessions disconnected'
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Disconnect failed' });
