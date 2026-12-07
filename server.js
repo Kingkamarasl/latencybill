@@ -682,7 +682,7 @@ app.get('/api/network-policies/router-script', authenticateToken, requireRole('a
       'SELECT id, blocked_domains, address_list_name, is_active FROM network_access_policies WHERE tenant_id = $1 ORDER BY name',
       [req.tenant.id]
     );
-    const script = '# Target router ID: ' + device.rows[0].id + '\\n' + buildRouterPolicyScript(result.rows);
+    const script = '# Target router ID: ' + device.rows[0].id + '\n' + buildRouterPolicyScript(result.rows);
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="latencybill-policy-' + device.rows[0].id + '.rsc"');
     res.send(script);
