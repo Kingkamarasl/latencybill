@@ -150,6 +150,15 @@ export default function CaptivePortal() {
           </div>
 
           <label className="block text-sm font-medium text-gray-700">
+            Trusted RouterOS login origins (HTTPS)
+            <input value={(settings.allowedLoginOrigins || []).join(', ')}
+              onChange={(event) => update('allowedLoginOrigins', event.target.value.split(',').map((item) => item.trim()).filter(Boolean))}
+              placeholder="https://10.10.0.1, https://wifi.example.com"
+              className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" />
+            <span className="mt-1 block text-xs font-normal text-gray-500">Only these exact HTTPS origins can receive subscriber login credentials. Add the origin used by the MikroTik Hotspot login page.</span>
+          </label>
+
+          <label className="block text-sm font-medium text-gray-700">
             Terms and conditions
             <textarea value={settings.termsText || ''} maxLength={5000} rows={5}
               onChange={(event) => update('termsText', event.target.value)}
