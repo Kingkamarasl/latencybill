@@ -1621,7 +1621,8 @@ app.get('/api/portal/:subdomain/config', async (req, res) => {
              s.background_url,
              COALESCE(s.primary_color, t.brand_primary_color, '#2563EB') AS primary_color,
              s.terms_text,
-             COALESCE(s.support_contact, t.contact_phone, t.contact_email) AS support_contact
+             COALESCE(s.support_contact, t.contact_phone, t.contact_email) AS support_contact,
+             COALESCE(s.allowed_login_origins, ARRAY[]::text[]) AS allowed_login_origins
       FROM tenants t
       LEFT JOIN tenant_portal_settings s ON s.tenant_id = t.id
       WHERE t.subdomain = $1
@@ -1641,7 +1642,8 @@ app.get('/api/portal/:subdomain/config', async (req, res) => {
       backgroundUrl: row.background_url,
       primaryColor: /^#[0-9A-Fa-f]{6}$/.test(row.primary_color || '') ? row.primary_color : '#2563EB',
       termsText: row.terms_text,
-      supportContact: row.support_contact
+      supportContact: row.support_contact,
+      allowedLoginOrigins: row.allowed_login_origins || []
     });
   } catch (err) {
     console.error('Public captive portal config failed:', err);
@@ -1661,7 +1663,8 @@ app.get('/api/portal/settings', authenticateToken, requireStaff, async (req, res
              s.background_url,
              COALESCE(s.primary_color, t.brand_primary_color, '#2563EB') AS primary_color,
              s.terms_text,
-             COALESCE(s.support_contact, t.contact_phone, t.contact_email) AS support_contact
+             COALESCE(s.support_contact, t.contact_phone, t.contact_email) AS support_contact,
+             COALESCE(s.allowed_login_origins, ARRAY[]::text[]) AS allowed_login_origins
       FROM tenants t
       LEFT JOIN tenant_portal_settings s ON s.tenant_id = t.id
       WHERE t.id = $1
@@ -1673,6 +1676,7 @@ app.get('/api/portal/settings', authenticateToken, requireStaff, async (req, res
       logoUrl: row.logo_url, backgroundUrl: row.background_url,
       primaryColor: /^#[0-9A-Fa-f]{6}$/.test(row.primary_color || '') ? row.primary_color : '#2563EB',
       termsText: row.terms_text || '', supportContact: row.support_contact || '',
+      allowedLoginOrigins: row.allowed_login_origins || [],
       portalUrl: `${String(process.env.BASE_URL || '').replace(/\/$/, '')}/portal/${row.subdomain}`
     });
   } catch (err) {
@@ -1685,13 +1689,13 @@ app.put('/api/portal/settings', authenticateToken, requireRole('admin', 'operato
   try {
     const validation = validateCaptivePortalSettings(req.body || {});
     if (!validation.ok) return res.status(400).json({ error: validation.error });
-    const { enabled, title, welcomeMessage, termsText, supportContact, primaryColor, logoUrl, backgroundUrl } = validation.value;
+    const { enabled, title, welcomeMessage, termsText, supportContact, primaryColor, logoUrl, backgroundUrl, allowedLoginOrigins } = validation.value;
 
     const result = await pool.query(`
       INSERT INTO tenant_portal_settings
         (tenant_id, enabled, portal_title, welcome_message, logo_url, background_url,
-         primary_color, terms_text, support_contact, updated_by, updated_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+         primary_color, terms_text, support_contact, updated_by, allowed_login_origins, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
       ON CONFLICT (tenant_id) DO UPDATE SET
         enabled = EXCLUDED.enabled,
         portal_title = EXCLUDED.portal_title,
@@ -1701,12 +1705,13 @@ app.put('/api/portal/settings', authenticateToken, requireRole('admin', 'operato
         primary_color = EXCLUDED.primary_color,
         terms_text = EXCLUDED.terms_text,
         support_contact = EXCLUDED.support_contact,
+        allowed_login_origins = EXCLUDED.allowed_login_origins,
         updated_by = EXCLUDED.updated_by,
         updated_at = NOW()
       RETURNING enabled, portal_title, welcome_message, logo_url, background_url,
-                primary_color, terms_text, support_contact, updated_at
+                primary_color, terms_text, support_contact, allowed_login_origins, updated_at
     `, [req.tenant.id, enabled, title, welcomeMessage, logoUrl, backgroundUrl,
-      primaryColor, termsText || null, supportContact || null, req.user.id]);
+      primaryColor, termsText || null, supportContact || null, req.user.id, allowedLoginOrigins]);
     await pool.query(`
       INSERT INTO audit_log
         (actor_type, actor_id, actor_username, action, entity_type, tenant_id, new_values)
@@ -1719,6 +1724,7 @@ app.put('/api/portal/settings', authenticateToken, requireRole('admin', 'operato
       enabled: row.enabled, title: row.portal_title, welcomeMessage: row.welcome_message,
       logoUrl: row.logo_url, backgroundUrl: row.background_url, primaryColor: row.primary_color,
       termsText: row.terms_text || '', supportContact: row.support_contact || '',
+      allowedLoginOrigins: row.allowed_login_origins || [],
       updatedAt: row.updated_at
     });
   } catch (err) {
