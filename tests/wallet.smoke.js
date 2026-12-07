@@ -20,7 +20,14 @@ function makeStubPool({ balance = 100, customerRows = [], expiryDate = null, loc
       queries.push({ sql, params });
       if (/pg_try_advisory_xact_lock/.test(sql)) return { rows: [{ locked: lockAcquired }] };
       if (/FOR UPDATE/.test(sql)) {
-        return { rows: [{ credit_balance: balance, plan_id: 'p1', status: 'active', expiry_date: expiryDate }] };
+        const customerId = params && params[0];
+        const matched = customerRows.find((row) => row.id === customerId);
+        return { rows: [{
+          credit_balance: balance,
+          plan_id: matched ? matched.plan_id || 'p1' : 'p1',
+          status: 'active',
+          expiry_date: matched ? matched.expiry_date : expiryDate
+        }] };
       }
       if (/INSERT INTO invoices/.test(sql)) return { rows: [{ id: 'inv-auto-1', invoice_number: 'INV-AUTO-1' }] };
       if (/INSERT INTO wallet_transactions/.test(sql)) return { rows: [{ id: 'tx-1' }] };
@@ -184,12 +191,12 @@ function findQuery(queries, pattern) {
   // --- autoRenewExpiring: window capped per cycle, tenant scoping ------------------
   {
     const rows = [
-      { id: 'c1', tenant_id: 'ten-1', credit_balance: 100, price: 2, currency: 'USD', billing_cycle: 'daily' },
-      { id: 'c2', tenant_id: 'ten-1', credit_balance: 100, price: 20, currency: 'USD', billing_cycle: 'monthly' }
+      { id: 'c1', tenant_id: 'ten-1', plan_id: 'p1', plan_name: 'Daily', expiry_date: new Date('2026-12-08T00:00:00.000Z'), credit_balance: 100, price: 2, currency: 'USD', billing_cycle: 'daily' },
+      { id: 'c2', tenant_id: 'ten-1', plan_id: 'p2', plan_name: 'Monthly', expiry_date: new Date('2026-12-08T00:00:00.000Z'), credit_balance: 100, price: 20, currency: 'USD', billing_cycle: 'monthly' }
     ];
     const pool = makeStubPool({ balance: 100, customerRows: rows });
     const svc = new WalletService(pool);
-    const results = await svc.autoRenewExpiring();
+    const results = await svc.autoRenewExpiring('ten-1');
 
     const candidates = findQuery(pool.queries, /FROM customers c/);
     check('candidate query issued', Boolean(candidates));
@@ -216,15 +223,25 @@ function findQuery(queries, pattern) {
     check('tenant id passed as param', candidates && candidates.params[0] === 'ten-9');
   }
 
+  // --- autoRenewExpiring: tenant scope is mandatory ---------------------------
+  {
+    const svc = new WalletService(makeStubPool());
+    let threw = false;
+    try { await svc.autoRenewExpiring(); } catch (err) {
+      threw = /tenantId is required/.test(err.message);
+    }
+    check('unscoped wallet renewal batch is rejected', threw);
+  }
+
   // --- autoRenewExpiring: one bad customer does not abort the batch ----------------
   {
     const rows = [
-      { id: 'bad', tenant_id: 'ten-1', credit_balance: 100, price: 0, currency: 'USD', billing_cycle: 'daily' },
-      { id: 'good', tenant_id: 'ten-1', credit_balance: 100, price: 5, currency: 'USD', billing_cycle: 'weekly' }
+      { id: 'bad', tenant_id: 'ten-1', plan_id: 'p1', plan_name: 'Bad', expiry_date: new Date('2026-12-08T00:00:00.000Z'), credit_balance: 100, price: 0, currency: 'USD', billing_cycle: 'daily' },
+      { id: 'good', tenant_id: 'ten-1', plan_id: 'p2', plan_name: 'Good', expiry_date: new Date('2026-12-08T00:00:00.000Z'), credit_balance: 100, price: 5, currency: 'USD', billing_cycle: 'weekly' }
     ];
     const pool = makeStubPool({ balance: 100, customerRows: rows });
     const svc = new WalletService(pool);
-    const results = await svc.autoRenewExpiring();
+    const results = await svc.autoRenewExpiring('ten-1');
     check('bad customer reported as failure', results[0].customerId === 'bad' && results[0].success === false);
     check('good customer still renewed after failure', results[1].customerId === 'good' && results[1].success === true);
   }
