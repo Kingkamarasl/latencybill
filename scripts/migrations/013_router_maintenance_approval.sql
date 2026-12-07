@@ -20,11 +20,17 @@ ALTER TABLE router_maintenance_windows
 
 ALTER TABLE router_maintenance_tasks
   ADD COLUMN IF NOT EXISTS execution_status VARCHAR(24) NOT NULL DEFAULT 'not_scheduled'
-    CHECK (execution_status IN ('not_scheduled', 'queued', 'running', 'succeeded', 'failed', 'manual_review', 'skipped'));
+    CHECK (execution_status IN ('not_scheduled', 'queued', 'running', 'awaiting_verification', 'succeeded', 'failed', 'manual_review', 'skipped'));
 ALTER TABLE router_maintenance_tasks
   ADD COLUMN IF NOT EXISTS operation_id UUID REFERENCES router_operations(id) ON DELETE SET NULL;
 ALTER TABLE router_maintenance_tasks
   ADD COLUMN IF NOT EXISTS execution_error TEXT;
+ALTER TABLE router_maintenance_tasks
+  ADD COLUMN IF NOT EXISTS execution_result JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE router_maintenance_tasks
+  ADD COLUMN IF NOT EXISTS execution_started_at TIMESTAMPTZ;
+ALTER TABLE router_maintenance_tasks
+  ADD COLUMN IF NOT EXISTS execution_finished_at TIMESTAMPTZ;
 
 CREATE INDEX IF NOT EXISTS router_maintenance_approval_due_idx
   ON router_maintenance_windows (tenant_id, starts_at)
