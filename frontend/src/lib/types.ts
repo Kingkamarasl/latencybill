@@ -282,6 +282,31 @@ export interface Payment {
   invoice_number?: string;
 }
 
+export interface CaptivePortalSettings {
+  enabled: boolean;
+  title: string;
+  welcomeMessage: string;
+  logoUrl?: string | null;
+  backgroundUrl?: string | null;
+  primaryColor: string;
+  termsText?: string;
+  supportContact?: string;
+  portalUrl?: string;
+  updatedAt?: string;
+}
+
+export interface PublicCaptivePortalConfig {
+  tenantName: string;
+  subdomain: string;
+  title: string;
+  welcomeMessage: string;
+  logoUrl?: string | null;
+  backgroundUrl?: string | null;
+  primaryColor: string;
+  termsText?: string | null;
+  supportContact?: string | null;
+}
+
 export interface Voucher {
   id: string;
   code: string;
