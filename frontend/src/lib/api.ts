@@ -7,7 +7,7 @@ import {
   type RouterEnrollment, type AdoptionChecklist, type CreateEnrollmentResponse,
   type DeviceDetail, type DeviceDiscovery, type RouterRecord,
   type ConfigBackupMeta, type ConfigBackup, type ConfigDiff,
-  type RevertJob, type TerminalSession,
+  type RevertJob, type TerminalSession, type RouterOperation,
 } from './types';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:3000';
@@ -119,6 +119,14 @@ export const getDeviceDetail = (id: string) => api.get<DeviceDetail>(`/api/devic
 export const getDeviceDiscovery = (id: string) => api.get<DeviceDiscovery>(`/api/devices/${id}/discovery`);
 export const runDeviceAction = (id: string, action: string, params?: Record<string, unknown>) =>
   api.post<Record<string, unknown>>(`/api/devices/${id}/actions`, { action, params });
+export const listRouterOperations = (id: string) =>
+  api.get<RouterOperation[]>(`/api/devices/${id}/operations`);
+export const recordRouterOperationVerification = (
+  deviceId: string, operationId: string,
+  data: { status: 'verified' | 'verification_timeout'; attempts: number; version?: string | null; uptime?: string | null; message: string },
+) => api.post<{ id: string; status: string }>(
+  `/api/devices/${deviceId}/operations/${operationId}/verification`, data,
+);
 export const getConfigSection = (id: string, section: string) =>
   api.get<{ section: string; records: RouterRecord[] }>(`/api/devices/${id}/config/${section}`);
 export const mutateConfigSection = (
