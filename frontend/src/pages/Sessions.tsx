@@ -146,7 +146,7 @@ export default function Sessions() {
             ) : (
               sessions.map((s) => (
                 <tr key={s.id} className="hover:bg-gray-50">
-                  <td className="px-6 py-4 font-medium text-gray-900">{s.customer_name}</td>
+                  <td className="px-6 py-4 font-medium text-gray-900"><div>{s.customer_name}</div><span className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[10px] font-medium ${s.customer_status === 'active' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>{s.customer_status}</span></td>
                   <td className="px-6 py-4 text-gray-600"><div>{s.device_name}</div><div className="text-xs text-gray-400">{s.router_ip || ''}</div></td>
                   <td className="px-6 py-4 text-gray-600 font-mono"><div>{s.framed_ip_address || '—'}</div><div className="text-xs text-gray-400">{s.calling_station_id || 'MAC unknown'}</div></td>
                   <td className="px-6 py-4 text-gray-600">{formatBytes(s.output_octets)}</td>
