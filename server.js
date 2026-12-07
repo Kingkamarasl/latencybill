@@ -2761,6 +2761,122 @@ app.get('/api/devices/:id/discovery', authenticateToken, requireStaff, nasFlag, 
   }
 });
 
+// --- Plan-only maintenance windows ------------------------------------------
+const MAINTENANCE_TASK_TYPES = new Set([
+  'firmware_review', 'routeros_upgrade', 'routerboard_upgrade', 'reboot', 'config_backup'
+]);
+
+app.get('/api/devices/maintenance/windows', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT w.id, w.title, w.notes, w.starts_at, w.ends_at, w.timezone, w.status,
+        w.created_at, w.updated_at,
+        COALESCE(json_agg(json_build_object(
+          'id', t.id, 'deviceId', t.device_id, 'deviceName', d.name,
+          'ipAddress', d.ip_address, 'taskType', t.task_type
+        ) ORDER BY d.name, t.task_type) FILTER (WHERE t.id IS NOT NULL), '[]'::json) AS tasks
+      FROM router_maintenance_windows w
+      LEFT JOIN router_maintenance_tasks t ON t.window_id = w.id AND t.tenant_id = w.tenant_id
+      LEFT JOIN mikrotik_devices d ON d.id = t.device_id AND d.tenant_id = t.tenant_id
+      WHERE w.tenant_id = $1
+      GROUP BY w.id
+      ORDER BY w.starts_at DESC
+      LIMIT 100
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('List maintenance windows failed:', err);
+    res.status(500).json({ error: 'Failed to list maintenance windows' });
+  }
+});
+
+app.post('/api/devices/maintenance/windows', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  const { title, notes, startsAt, endsAt, timezone, tasks } = req.body || {};
+  const cleanTitle = typeof title === 'string' ? title.trim() : '';
+  if (!cleanTitle || cleanTitle.length > 120) return res.status(400).json({ error: 'A title of 1–120 characters is required' });
+  const isoWithZone = /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,3})?)?(?:Z|[+-]\\d{2}:\\d{2})$/;
+  if (typeof startsAt !== 'string' || !isoWithZone.test(startsAt) ||
+      typeof endsAt !== 'string' || !isoWithZone.test(endsAt)) {
+    return res.status(400).json({ error: 'Start and end times must be ISO timestamps with an explicit timezone' });
+  }
+  const start = new Date(startsAt), end = new Date(endsAt);
+  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) ||
+      start.getTime() < Date.now() + 5 * 60 * 1000 || end <= start ||
+      end.getTime() - start.getTime() > 24 * 60 * 60 * 1000) {
+    return res.status(400).json({ error: 'Choose a future window at least 5 minutes away and no longer than 24 hours' });
+  }
+  const zone = typeof timezone === 'string' && timezone.length <= 80 ? timezone : 'UTC';
+  try { new Intl.DateTimeFormat('en-US', { timeZone: zone }); }
+  catch (_) { return res.status(400).json({ error: 'Invalid time zone' }); }
+  if (!Array.isArray(tasks) || tasks.length < 1 || tasks.length > 100) {
+    return res.status(400).json({ error: 'Select between 1 and 100 maintenance tasks' });
+  }
+  const normalizedTasks = [];
+  const uniqueTasks = new Set();
+  for (const task of tasks) {
+    if (!task || typeof task.deviceId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(task.deviceId) ||
+        !MAINTENANCE_TASK_TYPES.has(task.taskType)) {
+      return res.status(400).json({ error: 'Each task needs a valid router ID and supported task type' });
+    }
+    const key = task.deviceId + ':' + task.taskType;
+    if (uniqueTasks.has(key)) return res.status(400).json({ error: 'Duplicate task for the same router' });
+    uniqueTasks.add(key);
+    normalizedTasks.push({ deviceId: task.deviceId, taskType: task.taskType });
+  }
+  const deviceIds = [...new Set(normalizedTasks.map((task) => task.deviceId))];
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const owned = await client.query(
+      'SELECT id FROM mikrotik_devices WHERE tenant_id = $1 AND id = ANY($2::uuid[])',
+      [req.tenant.id, deviceIds]
+    );
+    if (owned.rows.length !== deviceIds.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'One or more selected routers were not found in this tenant' });
+    }
+    const inserted = await client.query(`
+      INSERT INTO router_maintenance_windows
+        (tenant_id, title, notes, starts_at, ends_at, timezone, created_by)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      RETURNING id, title, notes, starts_at, ends_at, timezone, status, created_at
+    `, [req.tenant.id, cleanTitle, typeof notes === 'string' ? notes.slice(0, 1000) : null,
+      start.toISOString(), end.toISOString(), zone, req.user.id || null]);
+    const window = inserted.rows[0];
+    for (const task of normalizedTasks) {
+      await client.query(`
+        INSERT INTO router_maintenance_tasks (window_id, tenant_id, device_id, task_type)
+        VALUES ($1, $2, $3, $4)
+      `, [window.id, req.tenant.id, task.deviceId, task.taskType]);
+    }
+    await client.query('COMMIT');
+    res.status(201).json({ ...window, tasks: normalizedTasks });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Create maintenance window failed:', err);
+    res.status(500).json({ error: 'Failed to create maintenance window' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/devices/maintenance/windows/:id/cancel', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      UPDATE router_maintenance_windows
+      SET status = 'cancelled', updated_at = NOW()
+      WHERE id = $1 AND tenant_id = $2 AND status = 'planned'
+      RETURNING id, status, updated_at
+    `, [req.params.id, req.tenant.id]);
+    if (!result.rows.length) return res.status(404).json({ error: 'Planned maintenance window not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error('Cancel maintenance window failed:', err);
+    res.status(500).json({ error: 'Failed to cancel maintenance window' });
+  }
+});
+
 // --- Read-only fleet firmware inventory -------------------------------------
 app.get('/api/devices/maintenance/inventory', authenticateToken, requireStaff, nasFlag, async (req, res) => {
   try {
