@@ -8,6 +8,7 @@ import {
   type DeviceDetail, type DeviceDiscovery, type RouterRecord,
   type ConfigBackupMeta, type ConfigBackup, type ConfigDiff,
   type RevertJob, type TerminalSession, type RouterOperation,
+  type RouterFirmwareInventory,
 } from './types';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:3000';
@@ -84,6 +85,8 @@ export const createPlan = (data: any) => api.post<Plan>('/api/plans', data);
 
 // Devices
 export const listDevices = () => api.get<Device[]>('/api/devices');
+export const getRouterFirmwareInventory = () =>
+  api.get<RouterFirmwareInventory>('/api/devices/maintenance/inventory');
 export const createDevice = (data: any) => api.post<Device>('/api/devices', data);
 export const updateDevice = (id: string, data: any) => api.patch<Device>(`/api/devices/${id}`, data);
 export const getDeviceHealth = (id: string) => api.get<DeviceHealth>(`/api/devices/${id}/health`);
