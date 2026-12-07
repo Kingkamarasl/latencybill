@@ -6,7 +6,7 @@ assert.deepEqual(validateJob('expiry_cron', {}), { tenantId: null });
 const tenantId = '123e4567-e89b-42d3-a456-426614174000';
 assert.deepEqual(validateJob('expiry_cron', {}, tenantId), { tenantId });
 assert.throws(() => validateJob('unknown_job', {}), /Unsupported automation job type/);
-assert.throws(() => validateJob('expiry_cron', { command: 'rm -rf' }), /Unsupported job payload field/);
+assert.throws(() => validateJob('expiry_cron', { command: 'rm -rf' }), /does not accept payload fields/);
 assert.throws(() => validateJob('expiry_cron', { tenantId }), /does not accept payload fields/);
 assert.throws(() => validateJob('expiry_cron', {}, 'not-a-uuid'), /Invalid tenantId/);
 
