@@ -39,6 +39,8 @@ export interface Customer {
   static_ip?: string | null;
   plan_id?: string | null;
   plan_name?: string | null;
+  network_policy_id?: string | null;
+  network_policy_name?: string | null;
   speed_download_kbps?: number | null;
   speed_upload_kbps?: number | null;
   created_at: string;
