@@ -403,3 +403,31 @@ export interface RouterFirmwareInventory {
   truncated: boolean;
   devices: RouterFirmwareInventoryItem[];
 }
+
+export type RouterMaintenanceTaskType =
+  | 'firmware_review'
+  | 'routeros_upgrade'
+  | 'routerboard_upgrade'
+  | 'reboot'
+  | 'config_backup';
+
+export interface RouterMaintenanceTask {
+  id?: string;
+  deviceId: string;
+  deviceName?: string | null;
+  ipAddress?: string | null;
+  taskType: RouterMaintenanceTaskType;
+}
+
+export interface RouterMaintenanceWindow {
+  id: string;
+  title: string;
+  notes?: string | null;
+  starts_at: string;
+  ends_at: string;
+  timezone: string;
+  status: 'planned' | 'cancelled';
+  created_at: string;
+  updated_at?: string;
+  tasks: RouterMaintenanceTask[];
+}
