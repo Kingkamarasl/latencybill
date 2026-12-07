@@ -238,6 +238,8 @@ export type ConfigSectionName =
 
 export interface Session {
   id: string;
+  customer_id: string;
+  customer_status: string;
   session_id: string;
   calling_station_id?: string | null;
   framed_ip_address?: string | null;
