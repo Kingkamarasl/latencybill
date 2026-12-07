@@ -27,11 +27,17 @@ async function main() {
 
     const limit = Math.min(100, Math.max(1, Number(process.env.STRIPE_WEBHOOK_RETRY_BATCH_SIZE) || 20));
     const leaseSeconds = Math.min(900, Math.max(30, Number(process.env.STRIPE_WEBHOOK_RETRY_LEASE_SECONDS) || 120));
-    const records = await claimWebhookRetries(pool, { limit, leaseSeconds });
+    let claimed = 0;
     let processed = 0;
     let failed = 0;
 
-    for (const record of records) {
+    // Claim one row at a time so every lease starts immediately before its
+    // provider API call; a large sequential batch cannot expire in the queue.
+    while (claimed < limit) {
+      const records = await claimWebhookRetries(pool, { limit: 1, leaseSeconds });
+      const record = records[0];
+      if (!record) break;
+      claimed += 1;
       try {
         const result = await processStripeWebhookRetry({ pool, gateway, record });
         if (result.processed) processed += 1;
@@ -43,7 +49,7 @@ async function main() {
       }
     }
 
-    const summary = { claimed: records.length, processed, failed };
+    const summary = { claimed, processed, failed };
     console.log('Stripe webhook retry batch complete:', JSON.stringify(summary));
     return summary;
   } finally {
