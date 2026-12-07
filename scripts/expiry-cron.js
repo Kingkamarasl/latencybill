@@ -4,11 +4,10 @@
  * Runs periodically (e.g. hourly) and drives the whole expiry loop:
  *   1. Sweep stale sessions (no Interim-Update for STALE_SESSION_MINUTES —
  *      e.g. a router that crashed without sending Accounting-On)
- *   2. Auto-renew from prepaid wallet (customers with auto_renew=true whose
- *      plan expires within the renewal window): creates a paid invoice and
- *      debits the wallet, extending expiry by 1 month
- *   3. Send expiry warnings (EXPIRY_WARN_DAYS ahead, at most one per 20h
- *      per customer, deduped via notification_log)
+ *   2. Auto-renew from prepaid wallet using one transaction for invoice,
+ *      wallet debit, and expiry extension, protected against concurrent runs
+ *   3. Send expiry warnings (EXPIRY_WARN_DAYS ahead) using durable database
+ *      claims, a lease, and a 20-hour per-customer cooldown
  *   4. Suspend customers past expiry_date + grace_period_days (or with
  *      overdue unpaid invoices) and kick their sessions via RADIUS
  *      Disconnect-Request
@@ -114,7 +113,7 @@ async function autoRenew(now) {
       ${tenantFilter}
   `, params);
 
-  let renewed = 0;
+  const stats = { renewed: 0, skipped: 0, failed: 0 };
   for (const c of candidates.rows) {
     try {
       // The invoice, wallet debit, and expiry extension are committed as one
@@ -137,19 +136,21 @@ async function autoRenew(now) {
       });
 
       if (result.success) {
-        renewed++;
+        stats.renewed++;
         console.log(`♻️  Auto-renewed ${c.username} (${result.invoiceNumber}), balance ${result.balanceAfter}`);
         // A renewal must also lift a pending expiry-based Session-Timeout:
         // the router will re-learn the new deadline on the next re-auth, and
         // the next hourly run of this cron keeps things consistent.
       } else {
+        stats.skipped++;
         console.log(`⚠️  Auto-renew skipped for ${c.username}: ${result.reason}`);
       }
     } catch (err) {
+      stats.failed++;
       console.error(`⚠️  Auto-renew failed for ${c.username}: ${err.message}`);
     }
   }
-  return renewed;
+  return stats;
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +174,7 @@ async function sendExpiryWarnings(now) {
       ${tenantFilter}
   `, params);
 
-  let sent = 0;
+  const stats = { sent: 0, skipped: 0, failed: 0 };
   for (const c of expiring.rows) {
     let claimId = null;
     try {
@@ -185,7 +186,10 @@ async function sendExpiryWarnings(now) {
         leaseMinutes: 15,
         cooldownHours: 20
       });
-      if (!claimId) continue;
+      if (!claimId) {
+        stats.skipped++;
+        continue;
+      }
 
       await notificationService.sendExpiryWarning({
         customerEmail: c.email,
@@ -197,9 +201,10 @@ async function sendExpiryWarnings(now) {
 
       const finalized = await markNotificationSent(pool, claimId);
       if (!finalized) throw new Error('Notification claim expired before it could be finalized');
-      sent++;
+      stats.sent++;
       console.log(`📧 Expiry warning sent to ${c.username} <${c.email}>`);
     } catch (err) {
+      stats.failed++;
       if (claimId) {
         try { await markNotificationFailed(pool, claimId, err); }
         catch (claimErr) { console.error('⚠️  Could not release notification claim:', claimErr.message); }
@@ -207,7 +212,7 @@ async function sendExpiryWarnings(now) {
       console.error(`⚠️  Expiry warning failed for ${c.username}: ${err.message}`);
     }
   }
-  return sent;
+  return stats;
 }
 
 // ---------------------------------------------------------------------------
