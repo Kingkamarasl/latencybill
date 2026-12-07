@@ -56,14 +56,7 @@ CREATE TRIGGER router_operation_events_no_update
     BEFORE UPDATE ON router_operation_events
     FOR EACH ROW EXECUTE FUNCTION deny_router_operation_event_mutation();
 
-DROP TRIGGER IF EXISTS router_operation_events_no_delete ON router_operation_events;
-CREATE TRIGGER router_operation_events_no_delete
-    BEFORE DELETE ON router_operation_events
-    FOR EACH ROW EXECUTE FUNCTION deny_router_operation_event_mutation();
-
-DROP TRIGGER IF EXISTS router_operation_events_no_truncate ON router_operation_events;
-CREATE TRIGGER router_operation_events_no_truncate
-    BEFORE TRUNCATE ON router_operation_events
-    FOR EACH STATEMENT EXECUTE FUNCTION deny_router_operation_event_mutation();
-
+-- Keep UPDATE blocked at row level. DELETE is revoked from PUBLIC but
+-- intentionally has no trigger so FK cascades can clean up history when a
+-- tenant or router is explicitly removed by an authorized owner.
 REVOKE UPDATE, DELETE, TRUNCATE ON router_operation_events FROM PUBLIC;
