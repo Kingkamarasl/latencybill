@@ -25,5 +25,7 @@ jobs:
         run: npm ci
       - name: Run automation lock tests
         run: npm run test:automation
+      - name: Run notification claim tests
+        run: npm run test:notification-claims
       - name: Run full regression suite
         run: npm test
