@@ -1144,9 +1144,9 @@ app.post('/api/payments/create', authenticateToken, requireRole('admin', 'operat
       if (!candidate) return fallbackOrigin;
       let parsed;
       try { parsed = new URL(candidate, fallbackOrigin); }
-      catch (_) { throw new Error('Invalid checkout return URL'); }
+      catch (_) { throw Object.assign(new Error('Invalid checkout return URL'), { status: 400 }); }
       if (!allowedReturnOrigins.has(parsed.origin)) {
-        throw new Error('Checkout return URL origin is not allowlisted');
+        throw Object.assign(new Error('Checkout return URL origin is not allowlisted'), { status: 400 });
       }
       return parsed.origin;
     };
@@ -1192,6 +1192,7 @@ app.post('/api/payments/create', authenticateToken, requireRole('admin', 'operat
       idempotencyKey
     });
   } catch (err) {
+    if (err.status === 400) return res.status(400).json({ error: err.message });
     console.error('Payment checkout failed:', err.message);
     res.status(500).json({ error: 'Failed to create payment' });
   }
