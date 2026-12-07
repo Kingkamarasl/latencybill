@@ -1207,21 +1207,29 @@ app.get('/api/devices/:id/unadopt-script', authenticateToken, requireRole('admin
 // ===========================================================================
 app.get('/api/sessions', authenticateToken, requireStaff, async (req, res) => {
   try {
-    const { active } = req.query;
+    const { active, search } = req.query;
     let query = `
-      SELECT s.id, s.session_id, s.calling_station_id, s.framed_ip_address,
-             s.input_octets, s.output_octets, s.start_time, s.stop_time,
-             s.is_active, c.username AS customer_name, d.name AS device_name
+      SELECT s.id, s.session_id, s.customer_id, s.device_id,
+             s.calling_station_id, s.framed_ip_address, s.input_octets, s.output_octets,
+             s.input_packets, s.output_packets, s.start_time, s.stop_time, s.is_active,
+             c.username AS customer_name, c.status AS customer_status,
+             c.blocked_at, c.block_reason, d.name AS device_name, d.ip_address AS router_ip
       FROM sessions s
-      JOIN customers c ON s.customer_id = c.id
-      JOIN mikrotik_devices d ON s.device_id = d.id
+      JOIN customers c ON s.customer_id = c.id AND c.tenant_id = s.tenant_id
+      JOIN mikrotik_devices d ON s.device_id = d.id AND d.tenant_id = s.tenant_id
       WHERE s.tenant_id = $1
     `;
     const params = [req.tenant.id];
-    if (active === 'true') {
-      query += ' AND s.is_active = true';
+    if (active === 'true') query += ' AND s.is_active = true';
+    if (active === 'false') query += ' AND s.is_active = false';
+    if (search) {
+      query += ` AND (c.username ILIKE ${params.length + 1}
+        OR COALESCE(s.framed_ip_address::text, '') ILIKE ${params.length + 1}
+        OR COALESCE(s.calling_station_id, '') ILIKE ${params.length + 1}
+        OR COALESCE(d.name, '') ILIKE ${params.length + 1})`;
+      params.push('%' + String(search).slice(0, 80) + '%');
     }
-    query += ' ORDER BY s.start_time DESC';
+    query += ' ORDER BY s.start_time DESC LIMIT 2000';
     const result = await pool.query(query, params);
     res.json(result.rows);
   } catch (err) {
