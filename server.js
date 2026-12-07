@@ -1722,7 +1722,6 @@ app.put('/api/portal/settings', authenticateToken, requireRole('admin', 'operato
       updatedAt: row.updated_at
     });
   } catch (err) {
-    if (err.statusCode === 400) return res.status(400).json({ error: err.message });
     console.error('Save captive portal settings failed:', err);
     return res.status(500).json({ error: 'Failed to save captive portal settings' });
   }
