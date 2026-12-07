@@ -42,6 +42,7 @@ const AUTO_RENEW_WINDOW_DAYS = parseInt(process.env.AUTO_RENEW_WINDOW_DAYS, 10) 
 // customers/devices in this tenant are processed; when unset, all tenants
 // are processed (single-tenant backward compatibility).
 const TENANT_ID = process.env.TENANT_ID || null;
+const QUEUE_RUN_ID = process.env.AUTOMATION_QUEUE_RUN_ID || null;
 
 const pool = new Pool({ connectionString: DATABASE_URL });
 const walletService = new WalletService(pool);
@@ -320,17 +321,37 @@ async function markOverdue(now) {
 
 async function run() {
   const now = new Date();
-  const runKey = randomUUID();
-  const started = await pool.query(`
-    INSERT INTO automation_job_runs
-      (tenant_id, job_key, scope_key, status, attempt_count, idempotency_key, started_at)
-    VALUES ($1, 'expiry_cron', $2, 'running', 1, $3, $4)
-    RETURNING id
-  `, [TENANT_ID, TENANT_ID || 'all-tenants', runKey, now]);
-  const runId = started.rows[0].id;
+  const lockClient = await pool.connect();
+  let lockAcquired = false;
+  let runId = QUEUE_RUN_ID;
+  const lockKey = `latencybill:expiry-cron:${TENANT_ID || 'all-tenants'}`;
 
-  console.log('⏰ Expiry cron starting at', now.toISOString(), 'run', runId);
   try {
+    const lock = await lockClient.query('SELECT pg_try_advisory_lock(hashtext($1)) AS locked', [lockKey]);
+    lockAcquired = lock.rows[0].locked;
+    if (!lockAcquired) throw new Error('An expiry automation cycle is already running for this scope');
+
+    if (QUEUE_RUN_ID) {
+      const existing = await pool.query(`
+        UPDATE automation_job_runs
+        SET status = 'running', started_at = COALESCE(started_at, NOW()),
+            finished_at = NULL, error_message = NULL, updated_at = NOW()
+        WHERE id = $1 AND status = 'running'
+        RETURNING id
+      `, [QUEUE_RUN_ID]);
+      if (existing.rowCount !== 1) throw new Error('Queued automation run record is missing or no longer running');
+    } else {
+      const runKey = randomUUID();
+      const started = await pool.query(`
+        INSERT INTO automation_job_runs
+          (tenant_id, job_key, scope_key, status, attempt_count, idempotency_key, started_at)
+        VALUES ($1, 'expiry_cron', $2, 'running', 1, $3, $4)
+        RETURNING id
+      `, [TENANT_ID, TENANT_ID || 'all-tenants', runKey, now]);
+      runId = started.rows[0].id;
+    }
+
+    console.log('⏰ Expiry cron starting at', now.toISOString(), 'run', runId);
     const summary = {
       staleSessionsClosed: await sweepStaleSessions(now),
       walletRenewals: await autoRenew(now),
@@ -349,13 +370,21 @@ async function run() {
     console.log('✅ Expiry cron complete', JSON.stringify(summary));
     return summary;
   } catch (err) {
-    await pool.query(`
-      UPDATE automation_job_runs
-      SET status = 'failed', finished_at = NOW(),
-          error_message = $2, updated_at = NOW()
-      WHERE id = $1
-    `, [runId, String(err.message || err).slice(0, 1000)]);
+    if (runId) {
+      await pool.query(`
+        UPDATE automation_job_runs
+        SET status = 'failed', finished_at = NOW(),
+            error_message = $2, updated_at = NOW()
+        WHERE id = $1 AND status = 'running'
+      `, [runId, String(err.message || err).slice(0, 1000)]);
+    }
     throw err;
+  } finally {
+    if (lockAcquired) {
+      try { await lockClient.query('SELECT pg_advisory_unlock(hashtext($1))', [lockKey]); }
+      catch (err) { console.error('Could not release expiry cron advisory lock:', err.message); }
+    }
+    lockClient.release();
   }
 }
 

@@ -258,7 +258,15 @@ export interface AutomationJob {
   result: Record<string, unknown> | null; error_message: string | null;
   created_at: string; updated_at: string;
 }
+export interface AutomationQueueJob {
+  id: string; tenant_id: string | null; job_key: string;
+  status: 'queued' | 'running' | 'succeeded' | 'dead';
+  attempt_count: number; max_attempts: number; available_at: string;
+  lease_expires_at: string | null; locked_by: string | null; last_error: string | null;
+  created_at: string; updated_at: string;
+}
 export interface AutomationSummary {
+  queue: { queued: number; running: number; dead: number; oldest_queued_at: string | null };
   metrics: { runs_24h: number; running: number; queued: number; failed_24h: number; failed_total: number; last_run_at: string | null };
   recentFailures: Pick<AutomationJob, 'id' | 'job_key' | 'scope_key' | 'status' | 'error_message' | 'created_at' | 'finished_at'>[];
   byJob: { job_key: string; runs_24h: number; failed_24h: number; last_run_at: string | null }[];
@@ -276,4 +284,22 @@ export async function listAutomationJobs(opts?: { status?: string; jobKey?: stri
 export async function getAutomationJob(id: string): Promise<AutomationJob> {
   const response = await api<{ job: AutomationJob }>('/automation/jobs/' + encodeURIComponent(id));
   return response.job;
+}
+
+export async function listAutomationQueue(status?: string): Promise<{ jobs: AutomationQueueJob[] }> {
+  const p = new URLSearchParams();
+  if (status) p.set('status', status);
+  return api<{ jobs: AutomationQueueJob[] }>('/automation/queue?' + p.toString());
+}
+
+
+// --- Platform-owned payment integrations ------------------------------------
+export interface PaymentIntegration {
+  id: string; provider: string; enabled: boolean; currency: string;
+  secretKeyConfigured: boolean; webhookSecretConfigured: boolean;
+  createdAt: string; updatedAt: string;
+}
+export async function listPaymentIntegrations(): Promise<PaymentIntegration[]> {
+  const result = await api<{ integrations: PaymentIntegration[] }>('/integrations/payments');
+  return result.integrations;
 }
