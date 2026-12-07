@@ -34,6 +34,9 @@ const { generateSetupScript } = require('./lib/setup-script-generator');
 const wireguardService = require('./lib/wireguard-service');
 const { encryptSecret, decryptSecret } = require('./lib/crypto-service');
 const { StripeGateway, MockGateway } = require('./lib/payment-gateway');
+const { PlatformPaymentIntegrations } = require('./lib/platform-payment-integrations');
+const { completeWebhookPayment } = require('./lib/payment-settlement');
+const { beginWebhookDelivery, markWebhookProcessed, markWebhookFailed } = require('./lib/webhook-events');
 const NotificationService = require('./lib/notification-service');
 const { auditMiddleware, AuditLogger } = require('./lib/audit-logger');
 const { AuthServiceV2, cfg: authV2Cfg, clientIp: authClientIp } = require('./lib/auth-v2');
@@ -95,25 +98,12 @@ if (process.env.NODE_ENV === 'production') {
 }
 
 // ---------------------------------------------------------------------------
-// Payment Gateway
+// Payment Gateway configuration
 // ---------------------------------------------------------------------------
-let paymentGateway;
-const PAYMENT_PROVIDER = process.env.PAYMENT_PROVIDER || 'mock'; // mock | stripe
+const PAYMENT_PROVIDER = process.env.PAYMENT_PROVIDER || 'mock'; // legacy fallback only
 const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
 const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET;
 const PAYMENT_CURRENCY = process.env.PAYMENT_CURRENCY || 'USD';
-
-if (PAYMENT_PROVIDER === 'stripe') {
-  if (!STRIPE_SECRET_KEY || !STRIPE_WEBHOOK_SECRET) {
-    console.error('❌ STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET required for Stripe provider');
-    process.exit(1);
-  }
-  paymentGateway = new StripeGateway({ secretKey: STRIPE_SECRET_KEY, webhookSecret: STRIPE_WEBHOOK_SECRET, currency: PAYMENT_CURRENCY });
-  console.log('💳 Payment gateway: Stripe');
-} else {
-  paymentGateway = new MockGateway({ currency: PAYMENT_CURRENCY });
-  console.log('💳 Payment gateway: Mock (dev mode)');
-}
 
 // ---------------------------------------------------------------------------
 // Database pool
@@ -121,6 +111,65 @@ if (PAYMENT_PROVIDER === 'stripe') {
 const pool = new Pool({
   connectionString: DATABASE_URL,
 });
+
+// Payment provider credentials are centrally managed in Platform Admin.
+// Environment variables remain a backward-compatible fallback only.
+const platformPaymentIntegrations = new PlatformPaymentIntegrations(pool);
+let paymentGatewayCache = null;
+
+async function resolvePaymentGateway() {
+  const centralRow = await platformPaymentIntegrations.get('stripe');
+  const central = centralRow && centralRow.enabled
+    ? await platformPaymentIntegrations.runtimeConfig('stripe')
+    : null;
+  if (central) {
+    const cacheKey = `central-stripe:${central.updatedAt}`;
+    if (paymentGatewayCache && paymentGatewayCache.key === cacheKey) return paymentGatewayCache.gateway;
+    const gateway = new StripeGateway({
+      secretKey: central.secretKey,
+      webhookSecret: central.webhookSecret,
+      currency: central.currency
+    });
+    if (!gateway.stripe) throw new Error('Stripe SDK is not installed on this server');
+    paymentGatewayCache = { key: cacheKey, gateway };
+    return gateway;
+  }
+
+  // Once Platform Admin has a Stripe record, disabling it is authoritative:
+  // legacy environment credentials must not silently reactivate the provider.
+  if (centralRow && !centralRow.enabled && PAYMENT_PROVIDER === 'stripe') {
+    throw new Error('Stripe is disabled in Platform Admin; legacy environment fallback is suppressed');
+  }
+
+  if (PAYMENT_PROVIDER === 'stripe') {
+    if (!STRIPE_SECRET_KEY || !STRIPE_WEBHOOK_SECRET) {
+      throw new Error('No enabled Platform Admin Stripe integration or complete legacy Stripe credentials');
+    }
+    const cacheKey = `legacy-stripe:${PAYMENT_CURRENCY}`;
+    if (paymentGatewayCache && paymentGatewayCache.key === cacheKey) return paymentGatewayCache.gateway;
+    const gateway = new StripeGateway({
+      secretKey: STRIPE_SECRET_KEY,
+      webhookSecret: STRIPE_WEBHOOK_SECRET,
+      currency: PAYMENT_CURRENCY
+    });
+    if (!gateway.stripe) throw new Error('Stripe SDK is not installed on this server');
+    paymentGatewayCache = { key: cacheKey, gateway };
+    return gateway;
+  }
+
+  if (PAYMENT_PROVIDER !== 'mock') {
+    throw new Error(`Unsupported payment provider: ${PAYMENT_PROVIDER}`);
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Mock payment provider is disabled in production; configure a real provider in Platform Admin');
+  }
+
+  const cacheKey = `mock:${PAYMENT_CURRENCY}`;
+  if (paymentGatewayCache && paymentGatewayCache.key === cacheKey) return paymentGatewayCache.gateway;
+  const gateway = new MockGateway({ currency: PAYMENT_CURRENCY });
+  paymentGatewayCache = { key: cacheKey, gateway };
+  return gateway;
+}
 
 // ---------------------------------------------------------------------------
 // Express app
@@ -1052,59 +1101,109 @@ app.get('/api/invoices', authenticateToken, requireStaff, async (req, res) => {
 // Create a payment intent / checkout session for an invoice
 app.post('/api/payments/create', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
   try {
-    const { invoiceId, amount, successUrl, cancelUrl, description } = req.body;
+    const { invoiceId, amount, successUrl, cancelUrl, description } = req.body || {};
+    if (!invoiceId) return res.status(400).json({ error: 'invoiceId is required' });
 
-    if (!invoiceId || amount === undefined) {
-      return res.status(400).json({ error: 'invoiceId and amount are required' });
-    }
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return res.status(400).json({ error: 'amount must be a positive number' });
-    }
-
-    // Verify invoice exists in THIS tenant and is unpaid
+    // Invoice data, not browser input, is authoritative for the checkout amount.
     const invoiceResult = await pool.query(
       'SELECT i.*, c.id AS customer_id FROM invoices i JOIN customers c ON i.customer_id = c.id WHERE i.id = $1 AND i.tenant_id = $2',
       [invoiceId, req.tenant.id]
     );
-    if (invoiceResult.rows.length === 0) {
-      return res.status(404).json({ error: 'Invoice not found' });
-    }
+    if (invoiceResult.rows.length === 0) return res.status(404).json({ error: 'Invoice not found' });
     const invoice = invoiceResult.rows[0];
-    if (invoice.status === 'paid') {
-      return res.status(409).json({ error: 'Invoice already paid' });
+    if (invoice.status === 'paid' || invoice.status === 'void') {
+      return res.status(409).json({ error: invoice.status === 'paid' ? 'Invoice already paid' : 'Invoice is void' });
     }
 
-    const idempotencyKey = `inv_${invoiceId}_${uuidv4()}`;
+    const totals = await pool.query(
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND tenant_id = $2 AND status = 'completed'",
+      [invoiceId, req.tenant.id]
+    );
+    const paid = Number(totals.rows[0].paid || 0);
+    const invoiceTotal = Number(invoice.amount);
+    const outstanding = Number((invoiceTotal - paid).toFixed(2));
+    if (!Number.isFinite(invoiceTotal) || invoiceTotal <= 0 || outstanding <= 0) {
+      return res.status(409).json({ error: 'Invoice has no outstanding balance' });
+    }
 
-    const payment = await paymentGateway.createPayment({
-      amount: numericAmount,
+    // Keep backwards compatibility with clients sending amount, but reject
+    // any attempt to underpay/overpay by changing the browser payload.
+    if (amount !== undefined) {
+      const requestedAmount = Number(amount);
+      if (!Number.isFinite(requestedAmount) || Number(requestedAmount.toFixed(2)) !== outstanding) {
+        return res.status(400).json({ error: 'Payment amount does not match the invoice balance' });
+      }
+    }
+
+    const invoiceCurrency = String(invoice.currency || PAYMENT_CURRENCY).toUpperCase();
+    const activeGateway = await resolvePaymentGateway();
+    if (invoiceCurrency !== String(activeGateway.currency || PAYMENT_CURRENCY).toUpperCase()) {
+      return res.status(409).json({ error: 'The active payment gateway is not configured for this invoice currency' });
+    }
+
+    // Stable key for the invoice balance: concurrent/retried requests resolve
+    // to the same provider checkout rather than creating multiple charges.
+    const amountUnits = activeGateway.toSmallestUnit(outstanding, invoiceCurrency);
+    const idempotencyKey = `inv_${invoiceId}_${invoiceCurrency}_${amountUnits}`;
+    const fallbackOrigin = new URL(BASE_URL).origin;
+    const allowedReturnOrigins = new Set([fallbackOrigin]);
+    for (const origin of ALLOWED_ORIGINS) {
+      try { allowedReturnOrigins.add(new URL(origin).origin); } catch (_) { /* invalid CORS entry is not a payment return origin */ }
+    }
+    const safeReturnBase = (candidate) => {
+      if (!candidate) return fallbackOrigin;
+      let parsed;
+      try { parsed = new URL(candidate, fallbackOrigin); }
+      catch (_) { throw Object.assign(new Error('Invalid checkout return URL'), { status: 400 }); }
+      if (!allowedReturnOrigins.has(parsed.origin)) {
+        throw Object.assign(new Error('Checkout return URL origin is not allowlisted'), { status: 400 });
+      }
+      return parsed.origin;
+    };
+    const payment = await activeGateway.createPayment({
+      amount: outstanding,
       customerId: invoice.customer_id,
       invoiceId,
       idempotencyKey,
       metadata: {
-        successUrl,
-        cancelUrl,
+        successUrl: safeReturnBase(successUrl),
+        cancelUrl: safeReturnBase(cancelUrl),
         description: description || `Payment for invoice ${invoiceId}`
       }
     });
 
-    // Store pending payment record
     await pool.query(`
-      INSERT INTO payments (invoice_id, customer_id, amount, currency, method, provider, intent_id, idempotency_key, status, tenant_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9)
-    `, [invoiceId, invoice.customer_id, numericAmount, PAYMENT_CURRENCY, payment.provider, payment.provider, payment.intentId, idempotencyKey, req.tenant.id]);
+      INSERT INTO payments
+        (invoice_id, customer_id, amount, currency, method, provider, intent_id, idempotency_key, status, tenant_id)
+      VALUES ($1, $2, $3, $4, 'card', $5, $6, $7, 'pending', $8)
+      ON CONFLICT (idempotency_key) DO NOTHING
+    `, [invoiceId, invoice.customer_id, outstanding, invoiceCurrency, payment.provider, payment.intentId, idempotencyKey, req.tenant.id]);
+
+    const stored = await pool.query(
+      'SELECT invoice_id, customer_id, amount, currency, provider, intent_id, status, tenant_id FROM payments WHERE idempotency_key = $1',
+      [idempotencyKey]
+    );
+    const attempt = stored.rows[0];
+    if (!attempt || String(attempt.invoice_id) !== String(invoiceId) ||
+        String(attempt.customer_id) !== String(invoice.customer_id) ||
+        String(attempt.tenant_id) !== String(req.tenant.id) ||
+        Number(attempt.amount).toFixed(2) !== outstanding.toFixed(2) ||
+        String(attempt.currency).toUpperCase() !== invoiceCurrency ||
+        attempt.provider !== payment.provider || attempt.intent_id !== payment.intentId) {
+      return res.status(409).json({ error: 'A conflicting payment attempt already exists for this invoice balance' });
+    }
 
     res.json({
       paymentId: payment.intentId,
       checkoutUrl: payment.checkoutUrl,
-      amount: payment.amount,
-      currency: payment.currency,
+      amount: outstanding,
+      currency: invoiceCurrency,
       provider: payment.provider,
       idempotencyKey
     });
   } catch (err) {
-    console.error(err);
+    if (err.status === 400) return res.status(400).json({ error: err.message });
+    console.error('Payment checkout failed:', err.message);
     res.status(500).json({ error: 'Failed to create payment' });
   }
 });
@@ -1119,15 +1218,15 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
       return res.status(400).json({ error: 'invoiceId, amount, method required' });
     }
     const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return res.status(400).json({ error: 'amount must be a positive number' });
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0 || Number(numericAmount.toFixed(2)) !== numericAmount) {
+      return res.status(400).json({ error: 'amount must be positive and contain no more than two decimal places' });
     }
 
     await client.query('BEGIN');
 
     // Invoice must exist in this tenant; lock it while we record the payment
     const invoiceResult = await client.query(
-      'SELECT id, customer_id, amount, status FROM invoices WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+      'SELECT id, customer_id, amount, currency, status FROM invoices WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
       [invoiceId, req.tenant.id]
     );
     if (invoiceResult.rows.length === 0) {
@@ -1135,9 +1234,25 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
       return res.status(404).json({ error: 'Invoice not found' });
     }
     const invoice = invoiceResult.rows[0];
-    if (invoice.status === 'paid') {
+    if (invoice.status === 'paid' || invoice.status === 'void') {
       await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'Invoice already paid' });
+      return res.status(409).json({ error: invoice.status === 'paid' ? 'Invoice already paid' : 'Invoice is void' });
+    }
+
+    const invoiceCurrency = String(invoice.currency || PAYMENT_CURRENCY).toUpperCase();
+    const paymentCurrency = String(currency || invoiceCurrency).toUpperCase();
+    if (paymentCurrency !== invoiceCurrency) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Payment currency must match the invoice currency' });
+    }
+    const priorTotals = await client.query(
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND tenant_id = $2 AND status = 'completed'",
+      [invoiceId, req.tenant.id]
+    );
+    const outstanding = Number((Number(invoice.amount) - Number(priorTotals.rows[0].paid || 0)).toFixed(2));
+    if (outstanding <= 0 || numericAmount > outstanding) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Payment amount exceeds the outstanding invoice balance' });
     }
 
     // A supplied reference doubles as the idempotency key (UNIQUE): replaying
@@ -1150,7 +1265,7 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
         INSERT INTO payments (invoice_id, customer_id, amount, currency, method, provider, reference, idempotency_key, status, tenant_id)
         VALUES ($1, $2, $3, $4, $5, 'manual', $6, $7, 'completed', $8)
         RETURNING *
-      `, [invoiceId, invoice.customer_id, numericAmount, currency || PAYMENT_CURRENCY, method, reference || null, idempotencyKey, req.tenant.id]);
+      `, [invoiceId, invoice.customer_id, numericAmount, invoiceCurrency, method, reference || null, idempotencyKey, req.tenant.id]);
       payment = result.rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
@@ -1161,15 +1276,15 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
     // Mark paid once completed payments cover the invoice total (supports
     // partial payments), then activate the customer.
     const totals = await client.query(
-      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND status = 'completed'",
-      [invoiceId]
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND tenant_id = $2 AND status = 'completed'",
+      [invoiceId, req.tenant.id]
     );
     const paidTotal = parseFloat(totals.rows[0].paid);
     const fullyPaid = paidTotal >= parseFloat(invoice.amount);
 
     if (fullyPaid) {
-      await client.query("UPDATE invoices SET status = 'paid', paid_date = NOW() WHERE id = $1", [invoiceId]);
-      await client.query("UPDATE customers SET status = 'active', updated_at = NOW() WHERE id = $1", [invoice.customer_id]);
+      await client.query("UPDATE invoices SET status = 'paid', paid_date = NOW() WHERE id = $1 AND tenant_id = $2", [invoiceId, req.tenant.id]);
+      await client.query("UPDATE customers SET status = 'active', updated_at = NOW() WHERE id = $1 AND tenant_id = $2", [invoice.customer_id, req.tenant.id]);
     }
 
     await client.query('COMMIT');
@@ -1220,159 +1335,97 @@ app.get('/api/payments', authenticateToken, requireStaff, async (req, res) => {
 // Shared helper: complete a payment from a verified webhook event.
 // Derives tenant from the invoice, records the payment idempotently,
 // marks the invoice paid and activates the customer — in one transaction.
-async function completeWebhookPayment({ provider, invoiceId, customerId, amount, currency, intentId }) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
 
-    const invoiceResult = await client.query(
-      'SELECT id, customer_id, tenant_id, amount, status FROM invoices WHERE id = $1 FOR UPDATE',
-      [invoiceId]
-    );
-    if (invoiceResult.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return { ok: false, reason: 'Invoice not found' };
-    }
-    const invoice = invoiceResult.rows[0];
-
-    // Don't trust webhook metadata blindly: the payment must reference the
-    // invoice's own customer.
-    if (String(invoice.customer_id) !== String(customerId)) {
-      await client.query('ROLLBACK');
-      return { ok: false, reason: 'Customer does not match invoice' };
-    }
-
-    const existingPayment = await client.query('SELECT id FROM payments WHERE intent_id = $1', [intentId]);
-    if (existingPayment.rows.length === 0) {
-      await client.query(`
-        INSERT INTO payments (invoice_id, customer_id, amount, currency, method, provider, intent_id, idempotency_key, status, tenant_id)
-        VALUES ($1, $2, $3, $4, 'card', $5, $6, $7, 'completed', $8)
-      `, [invoiceId, customerId, amount, currency, provider, intentId, `${provider}_${intentId}`, invoice.tenant_id]);
-
-      await client.query(
-        "UPDATE invoices SET status = 'paid', paid_date = NOW() WHERE id = $1 AND status != 'paid'",
-        [invoiceId]
-      );
-      await client.query(
-        "UPDATE customers SET status = 'active', updated_at = NOW() WHERE id = $1",
-        [customerId]
-      );
-    }
-
-    await client.query('COMMIT');
-    return { ok: true, duplicate: existingPayment.rows.length > 0 };
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
-  }
-}
-
-if (PAYMENT_PROVIDER === 'stripe') {
-  app.post('/api/webhooks/stripe', async (req, res) => {
+app.post('/api/webhooks/stripe', async (req, res) => {
+    let eventId = null;
     try {
+      const activeGateway = await resolvePaymentGateway();
+      if (!(activeGateway instanceof StripeGateway)) return res.status(503).json({ error: 'Stripe payments are not enabled' });
       const signature = req.headers['stripe-signature'];
-      if (!signature) {
-        return res.status(400).json({ error: 'Missing Stripe signature' });
-      }
-      if (!req.rawBody) {
-        return res.status(400).json({ error: 'Missing raw request body' });
-      }
+      if (!signature) return res.status(400).json({ error: 'Missing Stripe signature' });
+      if (!req.rawBody) return res.status(400).json({ error: 'Missing raw request body' });
 
       let event;
       try {
-        event = paymentGateway.verifyWebhook({ rawBody: req.rawBody, signature });
+        event = activeGateway.verifyWebhook({ rawBody: req.rawBody, signature });
       } catch (err) {
-        console.error('❌ Webhook verification failed:', err.message);
+        console.error('Webhook verification failed:', err.message);
         return res.status(400).json({ error: 'Invalid signature' });
       }
 
-      const { id: eventId, type, data } = event;
+      eventId = event.id;
+      const { type, data } = event;
+      if (!eventId) return res.status(400).json({ error: 'Webhook event ID is required' });
 
-      // Idempotency: UNIQUE(provider, event_id) makes concurrent replays safe
-      try {
-        await pool.query(
-          'INSERT INTO webhook_events (provider, event_id, event_type, processed) VALUES ($1, $2, $3, false)',
-          ['stripe', eventId, type]
-        );
-      } catch (err) {
-        if (err.code === '23505') return res.json({ received: true, duplicate: true });
-        throw err;
-      }
+      const delivery = await beginWebhookDelivery(pool, { provider: 'stripe', eventId, eventType: type });
+      if (delivery.duplicate) return res.json({ received: true, duplicate: true });
 
       if (type === 'checkout.session.completed') {
-        const session = data; // verifyWebhook returns event.data.object
-        const customerId = session.metadata?.customerId;
-        const invoiceId = session.metadata?.invoiceId;
-        const amount = session.amount_total
-          ? paymentGateway.fromSmallestUnit(session.amount_total, session.currency || PAYMENT_CURRENCY)
-          : 0;
-
-        if (customerId && invoiceId) {
-          const result = await completeWebhookPayment({
-            provider: 'stripe', invoiceId, customerId, amount,
-            currency: (session.currency || PAYMENT_CURRENCY).toUpperCase(),
-            intentId: session.id
-          });
-          if (result.ok && !result.duplicate) {
-            console.log(`✅ Payment activated customer ${customerId} for invoice ${invoiceId}`);
-          }
+        const session = data;
+        const customerId = session.metadata && session.metadata.customerId;
+        const invoiceId = session.metadata && session.metadata.invoiceId;
+        if (!customerId || !invoiceId || !session.id || session.amount_total === undefined) {
+          throw new Error('Completed checkout is missing required payment metadata');
+        }
+        if (session.payment_status !== 'paid') {
+          throw new Error('Checkout session is not confirmed as paid by the provider');
+        }
+        const currency = String(session.currency || PAYMENT_CURRENCY).toUpperCase();
+        const amount = activeGateway.fromSmallestUnit(session.amount_total, currency);
+        const result = await completeWebhookPayment(pool, {
+          provider: 'stripe', invoiceId, customerId, amount, currency, intentId: session.id
+        });
+        if (!result.ok) throw new Error(result.reason || 'Payment settlement validation failed');
+        if (!result.duplicate) {
+          console.log(`Payment confirmed for invoice ${invoiceId}; invoice paid: ${result.invoicePaid}`);
         }
       }
 
-      await pool.query(
-        'UPDATE webhook_events SET processed = true, processed_at = NOW(), response_status = 200 WHERE provider = $1 AND event_id = $2',
-        ['stripe', eventId]
-      );
+      await markWebhookProcessed(pool, { provider: 'stripe', eventId });
       res.json({ received: true });
     } catch (err) {
-      console.error('❌ Webhook handler error:', err.message);
-      res.status(500).json({ error: 'Webhook handler failed' });
+      console.error('Stripe webhook processing failed:', err.message);
+      await markWebhookFailed(pool, { provider: 'stripe', eventId }).catch(() => {});
+      res.status(500).json({ error: 'Webhook processing failed; provider may retry' });
     }
   });
-}
 
 // Mock webhook: development only. NEVER registered in production or when a
 // real payment provider is configured — it completes payments without proof.
-if (PAYMENT_PROVIDER === 'mock' && process.env.NODE_ENV !== 'production') {
+if (process.env.NODE_ENV !== 'production') {
   app.post('/api/webhooks/mock', async (req, res) => {
+    let eventId = null;
     try {
+      const activeGateway = await resolvePaymentGateway();
+      if (!(activeGateway instanceof MockGateway)) return res.status(404).json({ error: 'Mock webhook is disabled' });
       const { type, data } = req.body || {};
-      if (!data || !data.id) {
-        return res.status(400).json({ error: 'data.id required' });
-      }
-      const eventId = data.id;
+      if (!data || !data.id) return res.status(400).json({ error: 'data.id required' });
+      eventId = String(data.eventId || data.id);
 
-      try {
-        await pool.query(
-          'INSERT INTO webhook_events (provider, event_id, event_type, processed) VALUES ($1, $2, $3, false)',
-          ['mock', eventId, type]
-        );
-      } catch (err) {
-        if (err.code === '23505') return res.json({ received: true, duplicate: true });
-        throw err;
-      }
+      const delivery = await beginWebhookDelivery(pool, { provider: 'mock', eventId, eventType: type });
+      if (delivery.duplicate) return res.json({ received: true, duplicate: true });
 
-      if (type === 'checkout.session.completed' && data.metadata) {
-        await completeWebhookPayment({
+      if (type === 'checkout.session.completed') {
+        if (!data.metadata || !data.metadata.invoiceId || !data.metadata.customerId) {
+          throw new Error('Completed mock checkout is missing payment metadata');
+        }
+        const result = await completeWebhookPayment({
           provider: 'mock',
           invoiceId: data.metadata.invoiceId,
           customerId: data.metadata.customerId,
-          amount: data.amount || 0,
-          currency: PAYMENT_CURRENCY,
+          amount: data.amount,
+          currency: String(data.currency || PAYMENT_CURRENCY).toUpperCase(),
           intentId: data.id
         });
+        if (!result.ok) throw new Error(result.reason || 'Mock payment settlement failed');
       }
 
-      await pool.query(
-        'UPDATE webhook_events SET processed = true, processed_at = NOW() WHERE provider = $1 AND event_id = $2',
-        ['mock', eventId]
-      );
+      await markWebhookProcessed(pool, { provider: 'mock', eventId });
       res.json({ received: true });
     } catch (err) {
-      console.error('❌ Mock webhook error:', err.message);
-      res.status(500).json({ error: 'Mock webhook failed' });
+      console.error('Mock webhook processing failed:', err.message);
+      await markWebhookFailed(pool, { provider: 'mock', eventId }).catch(() => {});
+      res.status(500).json({ error: 'Webhook processing failed; retry is safe' });
     }
   });
 }

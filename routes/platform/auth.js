@@ -28,6 +28,7 @@ const { makePlatformGuards } = require('./guards');
 const { registerPlatformAuditRoutes } = require('./audit');
 const { registerPlatformTenantRoutes } = require('./tenants');
 const { registerPlatformAutomationRoutes } = require('./automation');
+const { registerPlatformPaymentIntegrationRoutes } = require('./payment-integrations');
 
 function createPlatformAdminRouter({ authService, rbac, featureFlags, config, pool = null, auditService = null, tenantsService = null }) {
   const router = express.Router();
@@ -169,6 +170,9 @@ function createPlatformAdminRouter({ authService, rbac, featureFlags, config, po
     if (!Array.isArray(roleIds)) throw httpError(400, 'roleIds must be an array');
     res.json(await rbac.assignRoles(req.params.id, roleIds, req.staff.id));
   }));
+
+  // --- Central payment integrations: platform-owned credentials/config ----------------
+  if (pool) registerPlatformPaymentIntegrationRoutes(router, { pool, auditService, guards });
 
   // --- audit trail (stage 2): /audit, /audit/export, /audit/verify --------------------
   if (auditService) {
