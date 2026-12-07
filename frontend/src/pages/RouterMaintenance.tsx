@@ -1,7 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, RefreshCw, Search, Wifi, WifiOff } from 'lucide-react';
-import { getRouterFirmwareInventory } from '@/lib/api';
-import type { RouterFirmwareInventory, RouterFirmwareInventoryItem } from '@/lib/types';
+import {
+  getRouterFirmwareInventory, listDevices, listRouterMaintenanceWindows,
+  createRouterMaintenanceWindow, cancelRouterMaintenanceWindow
+} from '@/lib/api';
+import type {
+  Device, RouterFirmwareInventory, RouterFirmwareInventoryItem,
+  RouterMaintenanceWindow, RouterMaintenanceTaskType
+} from '@/lib/types';
 
 function csvCell(value: unknown): string {
   const text = value == null ? '' : String(value);
@@ -40,6 +46,32 @@ export default function RouterMaintenance() {
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'updates' | 'current' | 'unreachable' | 'review'>('all');
+  const [routerChoices, setRouterChoices] = useState<Device[]>([]);
+  const [windows, setWindows] = useState<RouterMaintenanceWindow[]>([]);
+  const [windowTitle, setWindowTitle] = useState('');
+  const [windowStart, setWindowStart] = useState('');
+  const [windowEnd, setWindowEnd] = useState('');
+  const [windowNotes, setWindowNotes] = useState('');
+  const [selectedRouterIds, setSelectedRouterIds] = useState<string[]>([]);
+  const [plannedTaskType, setPlannedTaskType] = useState<RouterMaintenanceTaskType>('firmware_review');
+  const [savingWindow, setSavingWindow] = useState(false);
+  const [windowBusyId, setWindowBusyId] = useState<string | null>(null);
+  const [windowError, setWindowError] = useState('');
+  const [windowSuccess, setWindowSuccess] = useState('');
+
+  useEffect(() => {
+    listDevices().then((response) => setRouterChoices(response.data)).catch(() => setRouterChoices([]));
+    loadMaintenanceWindows();
+  }, []);
+
+  async function loadMaintenanceWindows() {
+    try {
+      const response = await listRouterMaintenanceWindows();
+      setWindows(response.data);
+    } catch (err: any) {
+      setWindowError(err.response?.data?.error || 'Could not load maintenance plans.');
+    }
+  }
 
   async function refreshInventory() {
     setLoading(true);
@@ -51,6 +83,52 @@ export default function RouterMaintenance() {
       setError(err.response?.data?.error || 'Could not load router firmware inventory.');
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function saveMaintenanceWindow(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setWindowError('');
+    setWindowSuccess('');
+    if (!windowTitle.trim() || !windowStart || !windowEnd || selectedRouterIds.length === 0) {
+      setWindowError('Enter a title, maintenance window and at least one router.');
+      return;
+    }
+    setSavingWindow(true);
+    try {
+      await createRouterMaintenanceWindow({
+        title: windowTitle.trim(),
+        notes: windowNotes.trim() || undefined,
+        startsAt: new Date(windowStart).toISOString(),
+        endsAt: new Date(windowEnd).toISOString(),
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+        tasks: selectedRouterIds.map((deviceId) => ({ deviceId, taskType: plannedTaskType }))
+      });
+      setWindowTitle('');
+      setWindowNotes('');
+      setSelectedRouterIds([]);
+      setWindowStart('');
+      setWindowEnd('');
+      await loadMaintenanceWindows();
+      setWindowSuccess('Maintenance window plan created. No router commands were executed.');
+    } catch (err: any) {
+      setWindowError(err.response?.data?.error || 'Could not create maintenance plan.');
+    } finally {
+      setSavingWindow(false);
+    }
+  }
+
+  async function cancelWindow(id: string) {
+    if (!confirm('Cancel this maintenance plan? This will not change any router configuration.')) return;
+    setWindowBusyId(id);
+    setWindowError('');
+    try {
+      await cancelRouterMaintenanceWindow(id);
+      await loadMaintenanceWindows();
+    } catch (err: any) {
+      setWindowError(err.response?.data?.error || 'Could not cancel maintenance plan.');
+    } finally {
+      setWindowBusyId(null);
     }
   }
 
@@ -108,6 +186,105 @@ export default function RouterMaintenance() {
         <Summary label="Unreachable" value={inventory ? unreachable : '—'} tone="red" />
         <Summary label="Needs review" value={inventory ? review : '—'} />
       </div>
+
+      <section className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm space-y-4">
+        <div>
+          <h2 className="font-semibold text-gray-900">Maintenance window planner</h2>
+          <p className="text-xs text-gray-500">Plan-only scheduling. Plans do not automatically run upgrades, backups or reboots.</p>
+        </div>
+        {windowError && <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{windowError}</div>}
+        {windowSuccess && <div className="rounded-lg border border-green-200 bg-green-50 p-3 text-sm text-green-800">{windowSuccess}</div>}
+        <form onSubmit={saveMaintenanceWindow} className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <label className="text-sm text-gray-700">
+            Window title
+            <input value={windowTitle} onChange={(event) => setWindowTitle(event.target.value)} maxLength={120}
+              placeholder="e.g. Core router firmware review" required
+              className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" />
+          </label>
+          <label className="text-sm text-gray-700">
+            Planned task for selected routers
+            <select value={plannedTaskType} onChange={(event) => setPlannedTaskType(event.target.value as RouterMaintenanceTaskType)}
+              className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2">
+              <option value="firmware_review">Firmware review</option>
+              <option value="routeros_upgrade">RouterOS upgrade</option>
+              <option value="routerboard_upgrade">RouterBOOT firmware upgrade</option>
+              <option value="reboot">Router reboot</option>
+              <option value="config_backup">Configuration backup</option>
+            </select>
+          </label>
+          <label className="text-sm text-gray-700">
+            Starts (your local time)
+            <input type="datetime-local" value={windowStart} onChange={(event) => setWindowStart(event.target.value)} required
+              className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" />
+          </label>
+          <label className="text-sm text-gray-700">
+            Ends (your local time)
+            <input type="datetime-local" value={windowEnd} onChange={(event) => setWindowEnd(event.target.value)} required
+              className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" />
+          </label>
+          <label className="text-sm text-gray-700 lg:col-span-2">
+            Notes (optional)
+            <textarea value={windowNotes} onChange={(event) => setWindowNotes(event.target.value)} maxLength={1000} rows={2}
+              placeholder="Customer notice, maintenance purpose, rollback notes…" 
+              className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" />
+          </label>
+          <div className="lg:col-span-2">
+            <div className="mb-2 text-sm font-medium text-gray-700">Routers ({selectedRouterIds.length} selected)</div>
+            {routerChoices.length === 0 ? (
+              <p className="text-xs text-gray-500">No registered routers found.</p>
+            ) : (
+              <div className="grid max-h-44 grid-cols-1 gap-2 overflow-y-auto rounded-lg border border-gray-200 p-3 sm:grid-cols-2">
+                {routerChoices.map((device) => (
+                  <label key={device.id} className="flex items-center gap-2 text-sm text-gray-700">
+                    <input type="checkbox" checked={selectedRouterIds.includes(device.id)}
+                      onChange={(event) => setSelectedRouterIds((current) => event.target.checked
+                        ? [...current, device.id] : current.filter((id) => id !== device.id))} />
+                    <span>{device.name} <span className="text-xs text-gray-400">({device.ip_address})</span></span>
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="lg:col-span-2 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-gray-500">Windows must be at least 5 minutes in the future and no longer than 24 hours.</p>
+            <button type="submit" disabled={savingWindow || routerChoices.length === 0}
+              className="rounded-lg bg-slate-800 px-4 py-2 text-sm font-medium text-white hover:bg-slate-900 disabled:opacity-50">
+              {savingWindow ? 'Saving plan…' : 'Create maintenance plan'}
+            </button>
+          </div>
+        </form>
+
+        <div className="border-t border-gray-200 pt-4">
+          <h3 className="mb-3 text-sm font-semibold text-gray-900">Scheduled plans</h3>
+          {windows.length === 0 ? <p className="text-sm text-gray-500">No maintenance windows planned yet.</p> : (
+            <div className="space-y-2">
+              {windows.map((window) => (
+                <div key={window.id} className="rounded-lg border border-gray-200 p-3">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                    <div>
+                      <div className="font-medium text-gray-900">{window.title}</div>
+                      <div className="text-xs text-gray-500">
+                        {new Date(window.starts_at).toLocaleString()} – {new Date(window.ends_at).toLocaleString()} · {window.timezone}
+                      </div>
+                      <div className="mt-1 text-xs text-gray-600">
+                        {window.tasks.map((task) => `${task.deviceName || task.deviceId}: ${task.taskType.replaceAll('_', ' ')}`).join(' · ')}
+                      </div>
+                      {window.notes && <div className="mt-1 text-xs text-gray-500">{window.notes}</div>}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className={`rounded-full px-2 py-1 text-xs ${window.status === 'planned' ? 'bg-blue-50 text-blue-700' : 'bg-gray-100 text-gray-600'}`}>{window.status}</span>
+                      {window.status === 'planned' && (
+                        <button type="button" onClick={() => cancelWindow(window.id)} disabled={windowBusyId === window.id}
+                          className="text-xs text-red-600 hover:underline disabled:opacity-50">Cancel</button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
 
       <div className="rounded-xl border border-gray-200 bg-white shadow-sm">
         <div className="flex flex-col gap-3 border-b border-gray-200 p-4 md:flex-row md:items-center md:justify-between">
