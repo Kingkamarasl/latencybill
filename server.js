@@ -2762,9 +2762,7 @@ app.get('/api/devices/:id/discovery', authenticateToken, requireStaff, nasFlag, 
 });
 
 // --- Plan-only maintenance windows ------------------------------------------
-const MAINTENANCE_TASK_TYPES = new Set([
-  'firmware_review', 'routeros_upgrade', 'routerboard_upgrade', 'reboot', 'config_backup'
-]);
+const { validateMaintenancePlan } = require('./lib/router-maintenance');
 
 app.get('/api/devices/maintenance/windows', authenticateToken, requireStaff, nasFlag, async (req, res) => {
   try {
@@ -2791,40 +2789,12 @@ app.get('/api/devices/maintenance/windows', authenticateToken, requireStaff, nas
 });
 
 app.post('/api/devices/maintenance/windows', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
-  const { title, notes, startsAt, endsAt, timezone, tasks } = req.body || {};
-  const cleanTitle = typeof title === 'string' ? title.trim() : '';
-  if (!cleanTitle || cleanTitle.length > 120) return res.status(400).json({ error: 'A title of 1–120 characters is required' });
-  const isoWithZone = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?)(?:Z|[+-]\d{2}:\d{2})$/;
-  if (typeof startsAt !== 'string' || !isoWithZone.test(startsAt) ||
-      typeof endsAt !== 'string' || !isoWithZone.test(endsAt)) {
-    return res.status(400).json({ error: 'Start and end times must be ISO timestamps with an explicit timezone' });
-  }
-  const start = new Date(startsAt), end = new Date(endsAt);
-  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) ||
-      start.getTime() < Date.now() + 5 * 60 * 1000 || end <= start ||
-      end.getTime() - start.getTime() > 24 * 60 * 60 * 1000) {
-    return res.status(400).json({ error: 'Choose a future window at least 5 minutes away and no longer than 24 hours' });
-  }
-  const zone = typeof timezone === 'string' && timezone.length <= 80 ? timezone : 'UTC';
-  try { new Intl.DateTimeFormat('en-US', { timeZone: zone }); }
-  catch (_) { return res.status(400).json({ error: 'Invalid time zone' }); }
-  if (!Array.isArray(tasks) || tasks.length < 1 || tasks.length > 100) {
-    return res.status(400).json({ error: 'Select between 1 and 100 maintenance tasks' });
-  }
-  const normalizedTasks = [];
-  const uniqueTasks = new Set();
-  for (const task of tasks) {
-    if (!task || typeof task.deviceId !== 'string' ||
-        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(task.deviceId) ||
-        !MAINTENANCE_TASK_TYPES.has(task.taskType)) {
-      return res.status(400).json({ error: 'Each task needs a valid router ID and supported task type' });
-    }
-    const key = task.deviceId + ':' + task.taskType;
-    if (uniqueTasks.has(key)) return res.status(400).json({ error: 'Duplicate task for the same router' });
-    uniqueTasks.add(key);
-    normalizedTasks.push({ deviceId: task.deviceId, taskType: task.taskType });
-  }
-  const deviceIds = [...new Set(normalizedTasks.map((task) => task.deviceId))];
+  const validation = validateMaintenancePlan(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  const {
+    title: cleanTitle, notes: cleanNotes, startsAt: start, endsAt: end,
+    timezone: zone, tasks: normalizedTasks, deviceIds
+  } = validation;
   let client = null;
   try {
     client = await pool.connect();
@@ -2857,7 +2827,7 @@ app.post('/api/devices/maintenance/windows', authenticateToken, requireRole('adm
         (tenant_id, title, notes, starts_at, ends_at, timezone, created_by)
       VALUES ($1, $2, $3, $4, $5, $6, $7)
       RETURNING id, title, notes, starts_at, ends_at, timezone, status, created_at
-    `, [req.tenant.id, cleanTitle, typeof notes === 'string' ? notes.slice(0, 1000) : null,
+    `, [req.tenant.id, cleanTitle, cleanNotes,
       start.toISOString(), end.toISOString(), zone, req.user.id || null]);
     const window = inserted.rows[0];
     for (const task of normalizedTasks) {
