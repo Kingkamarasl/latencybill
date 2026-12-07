@@ -20,4 +20,4 @@ RADIUS accounting records connection metadata and byte counters; it does not rec
 Domain-category controls and application restrictions require a separately configured DNS filtering or router firewall policy. Such controls should be disclosed to subscribers, limited to the service's legitimate network-management purpose, and audited. They are not silently enabled by this stage.
 
 ## Deployment
-Apply migration `015_subscriber_access_activity.sql` with the normal migration runner before deploying this feature. No production migration, router command, or deployment has been performed by this branch.
+Apply migration `016_subscriber_access_activity.sql` with the normal migration runner before deploying this feature. No production migration, router command, or deployment has been performed by this branch.
