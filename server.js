@@ -45,6 +45,7 @@ const { generateInvoiceBuffer } = require('./lib/pdf-invoice');
 const { TenantContext } = require('./lib/tenant-middleware');
 const WalletService = require('./lib/wallet-service');
 const { tenantScopedEnvironment } = require('./lib/automation/tenant-scope');
+const { enqueueJob } = require('./lib/automation/job-queue');
 const SupportService = require('./lib/support-service');
 const FeatureFlags = require('./lib/feature-flags');
 const { EnrollmentService, generateRouterSecret, generateApiPassword, createRateLimiter } = require('./lib/enrollment-service');
@@ -2897,23 +2898,54 @@ app.post('/api/devices/:id/actions', authenticateToken, requireRole('admin', 'op
       const status = dispatched ? 'dispatched' : 'succeeded';
       const summary = { sent: result.sent === true, ok: result.ok === true, note: result.note || null };
       let operationTrackingWarning = null;
+      const client = await pool.connect();
       try {
-        await pool.query(`
+        await client.query('BEGIN');
+        await client.query(`
           UPDATE router_operations
           SET status = $1, dispatched_at = CASE WHEN $1 = 'dispatched' THEN NOW() ELSE dispatched_at END,
               completed_at = CASE WHEN $1 = 'succeeded' THEN NOW() ELSE completed_at END,
               result_summary = $2::jsonb
           WHERE id = $3 AND tenant_id = $4
         `, [status, JSON.stringify(summary), operationId, req.tenant.id]);
-        await pool.query(`
+        await client.query(`
           INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
           VALUES ($1, $2, $3, $4::jsonb)
         `, [operationId, req.tenant.id, status, JSON.stringify(summary)]);
+        if (dispatched) {
+          await enqueueJob(client, {
+            jobKey: 'router_recovery_check',
+            tenantId: req.tenant.id,
+            payload: { action, deviceId: device.id, operationId },
+            idempotencyKey: `router-recovery:${operationId}`,
+            availableAt: new Date(Date.now() + 10000),
+            maxAttempts: 10
+          });
+        }
+        await client.query('COMMIT');
       } catch (trackingErr) {
-        // The router command may already have run. Never turn a dispatched
-        // maintenance command into an apparent failure that invites a retry.
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        // The router command may already have run. Preserve that fact and
+        // never turn it into an apparent action failure that invites a retry.
         console.error('Router operation tracking update failed:', trackingErr);
-        operationTrackingWarning = 'Router action was sent, but its final dispatch state could not be saved. Check operation history before retrying.';
+        operationTrackingWarning = 'Router action was sent, but durable recovery verification could not be scheduled. Check live system health and operation history; do not repeat the command.';
+        try {
+          await pool.query(`
+            UPDATE router_operations
+            SET status = 'dispatched', dispatched_at = COALESCE(dispatched_at, NOW()),
+                result_summary = $1::jsonb,
+                verification_message = $2
+            WHERE id = $3 AND tenant_id = $4 AND status IN ('requested', 'dispatched')
+          `, [JSON.stringify(summary), operationTrackingWarning, operationId, req.tenant.id]);
+          await pool.query(`
+            INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+            VALUES ($1, $2, 'verification_enqueue_failed', $3::jsonb)
+          `, [operationId, req.tenant.id, JSON.stringify({ message: operationTrackingWarning })]);
+        } catch (fallbackErr) {
+          console.error('Router operation fallback audit failed:', fallbackErr);
+        }
+      } finally {
+        client.release();
       }
       return res.json({ ...result, operationId, ...(operationTrackingWarning ? { operationTrackingWarning } : {}) });
     }
