@@ -8,7 +8,7 @@ import {
   type DeviceDetail, type DeviceDiscovery, type RouterRecord,
   type ConfigBackupMeta, type ConfigBackup, type ConfigDiff,
   type RevertJob, type TerminalSession, type RouterOperation,
-  type RouterFirmwareInventory,
+  type RouterFirmwareInventory, type RouterMaintenanceWindow, type RouterMaintenanceTaskType,
 } from './types';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:3000';
@@ -87,6 +87,14 @@ export const createPlan = (data: any) => api.post<Plan>('/api/plans', data);
 export const listDevices = () => api.get<Device[]>('/api/devices');
 export const getRouterFirmwareInventory = () =>
   api.get<RouterFirmwareInventory>('/api/devices/maintenance/inventory');
+export const listRouterMaintenanceWindows = () =>
+  api.get<RouterMaintenanceWindow[]>('/api/devices/maintenance/windows');
+export const createRouterMaintenanceWindow = (data: {
+  title: string; notes?: string; startsAt: string; endsAt: string; timezone: string;
+  tasks: Array<{ deviceId: string; taskType: RouterMaintenanceTaskType }>;
+}) => api.post<RouterMaintenanceWindow>('/api/devices/maintenance/windows', data);
+export const cancelRouterMaintenanceWindow = (id: string) =>
+  api.post<{ id: string; status: string; updated_at: string }>(`/api/devices/maintenance/windows/${id}/cancel`, {});
 export const createDevice = (data: any) => api.post<Device>('/api/devices', data);
 export const updateDevice = (id: string, data: any) => api.patch<Device>(`/api/devices/${id}`, data);
 export const getDeviceHealth = (id: string) => api.get<DeviceHealth>(`/api/devices/${id}/health`);
