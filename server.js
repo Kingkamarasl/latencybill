@@ -30,6 +30,7 @@ const dgram = require('dgram');
 const path = require('path');
 const radius = require('radius');
 const { sendDisconnectRequest, sendCoARequest, initCoaSocket, closeCoaSocket } = require('./lib/radius-client');
+const { validateCustomerAccessInput, validateActivityLimit, isUuid } = require('./lib/subscriber-access');
 const { generateSetupScript } = require('./lib/setup-script-generator');
 const wireguardService = require('./lib/wireguard-service');
 const { encryptSecret, decryptSecret } = require('./lib/crypto-service');
@@ -481,6 +482,49 @@ app.get('/api/customers/:id', authenticateToken, requireStaff, async (req, res) 
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Failed to fetch customer' });
+  }
+});
+
+app.get('/api/customers/:id/activity', authenticateToken, requireStaff, async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid customer ID' });
+  const limit = validateActivityLimit(req.query.limit, 50);
+  if (limit === null) return res.status(400).json({ error: 'limit must be between 1 and 100' });
+  try {
+    const customer = await pool.query(
+      'SELECT id, username, status FROM customers WHERE id = $1 AND tenant_id = $2',
+      [req.params.id, req.tenant.id]
+    );
+    if (!customer.rows.length) return res.status(404).json({ error: 'Customer not found' });
+
+    const [sessions, totals] = await Promise.all([
+      pool.query(`
+        SELECT s.id, s.session_id, s.calling_station_id, s.framed_ip_address::text AS ip_address,
+               s.nas_ip_address::text AS nas_ip_address, s.input_octets, s.output_octets,
+               s.start_time, s.stop_time, s.is_active, s.terminate_cause,
+               s.updated_at, d.name AS device_name,
+               MAX(ar.received_at) AS last_accounting_at,
+               COUNT(ar.id)::int AS accounting_updates
+        FROM sessions s
+        LEFT JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+        LEFT JOIN accounting_records ar ON ar.session_id = s.session_id AND ar.tenant_id = s.tenant_id
+        WHERE s.customer_id = $1 AND s.tenant_id = $2
+        GROUP BY s.id, d.name
+        ORDER BY s.start_time DESC
+        LIMIT $3
+      `, [req.params.id, req.tenant.id, limit]),
+      pool.query(`
+        SELECT COUNT(*)::int AS total_sessions,
+               COUNT(*) FILTER (WHERE is_active = true)::int AS active_sessions,
+               COALESCE(SUM(input_octets), 0)::bigint AS total_upload_bytes,
+               COALESCE(SUM(output_octets), 0)::bigint AS total_download_bytes
+        FROM sessions
+        WHERE customer_id = $1 AND tenant_id = $2
+      `, [req.params.id, req.tenant.id])
+    ]);
+    res.json({ customer: customer.rows[0], sessions: sessions.rows, totals: totals.rows[0] });
+  } catch (err) {
+    console.error('Customer activity lookup failed:', err);
+    res.status(500).json({ error: 'Failed to fetch customer activity' });
   }
 });
 
