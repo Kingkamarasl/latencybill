@@ -7,7 +7,10 @@
 - Tenant-scoped settings API: `GET /api/portal/settings` and `PUT /api/portal/settings`.
 - A public hosted login page at `/portal/:subdomain`.
 - HTTPS-only logo/background asset URLs, validated primary color and bounded text fields.
+- An explicit allowlist of trusted HTTPS RouterOS login origins.
 - Portal settings changes are written to the existing audit log.
+
+The public login form will submit credentials only when the incoming `link-login-only` URL origin exactly matches an origin in the tenant allowlist. If no origin is configured or a URL does not match, the portal refuses to submit the credentials. Configure the exact origin (scheme, host and optional port), for example `https://10.10.0.1` or `https://hotspot.example.net:8443`.
 
 ## RouterOS integration model
 
