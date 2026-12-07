@@ -23,6 +23,7 @@ const Sessions = lazy(() => import('@/pages/Sessions'));
 const Invoices = lazy(() => import('@/pages/Invoices'));
 const Payments = lazy(() => import('@/pages/Payments'));
 const Vouchers = lazy(() => import('@/pages/Vouchers'));
+const NetworkPolicies = lazy(() => import('@/pages/NetworkPolicies'));
 const Bandwidth = lazy(() => import('@/pages/Bandwidth'));
 const Support = lazy(() => import('@/pages/Support'));
 const Alerts = lazy(() => import('@/pages/Alerts'));
@@ -56,6 +57,7 @@ export default function App() {
             <Route path="devices/:id" element={<DeviceDetail />} />
             <Route path="adoption" element={<Adoption />} />
             <Route path="sessions" element={<Sessions />} />
+            <Route path="network/policies" element={<NetworkPolicies />} />
             <Route path="invoices" element={<Invoices />} />
             <Route path="payments" element={<Payments />} />
             <Route path="vouchers" element={<Vouchers />} />
