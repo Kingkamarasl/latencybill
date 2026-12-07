@@ -2836,6 +2836,18 @@ app.post('/api/devices/maintenance/windows', authenticateToken, requireRole('adm
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'One or more selected routers were not found in this tenant' });
     }
+    const overlap = await client.query(`
+      SELECT w.id, w.title
+      FROM router_maintenance_tasks t
+      JOIN router_maintenance_windows w ON w.id = t.window_id AND w.tenant_id = t.tenant_id
+      WHERE t.tenant_id = $1 AND t.device_id = ANY($2::uuid[])
+        AND w.status = 'planned' AND w.starts_at < $4 AND w.ends_at > $3
+      LIMIT 1
+    `, [req.tenant.id, deviceIds, start.toISOString(), end.toISOString()]);
+    if (overlap.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: `A selected router already has an overlapping maintenance window: ${overlap.rows[0].title}` });
+    }
     const inserted = await client.query(`
       INSERT INTO router_maintenance_windows
         (tenant_id, title, notes, starts_at, ends_at, timezone, created_by)
