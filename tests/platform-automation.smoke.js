@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const express = require('express');
-const { registerPlatformAutomationRoutes, safeError } = require('../routes/platform/automation');
+const { registerPlatformAutomationRoutes } = require('../routes/platform/automation');
 const { makePlatformGuards } = require('../routes/platform/guards');
 
 const RUN_ID = '3c4b1a4e-2f6a-4f8a-9d71-4f9a1c2b3d4e';
@@ -65,6 +65,11 @@ async function call(method, path, req = {}) {
 
   const invalidFilter = await call('GET', '/automation/jobs', { query: { status: 'unknown' } });
   assert.equal(invalidFilter.statusCode, 400);
+  const invalidCursor = await call('GET', '/automation/jobs', { query: { cursor: 'not-a-cursor' } });
+  assert.equal(invalidCursor.statusCode, 400);
+  const list = await call('GET', '/automation/jobs', { query: { status: 'failed', limit: '10' } });
+  assert.equal(list.statusCode, 200);
+  assert.ok(calls.some((entry) => entry.sql.includes('ORDER BY created_at DESC, id DESC')));
 
   allowed = false;
   const forbidden = await call('GET', '/automation/summary');
