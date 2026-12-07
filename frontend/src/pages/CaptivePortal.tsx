@@ -4,7 +4,7 @@ import { getCaptivePortalSettings, updateCaptivePortalSettings } from '@/lib/api
 import type { CaptivePortalSettings } from '@/lib/types';
 
 const DEFAULTS: CaptivePortalSettings = {
-  enabled: true,
+  enabled: false,
   title: 'Wi-Fi access',
   welcomeMessage: 'Sign in to connect to the internet.',
   logoUrl: '',
