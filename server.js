@@ -36,6 +36,7 @@ const { encryptSecret, decryptSecret } = require('./lib/crypto-service');
 const { StripeGateway, MockGateway } = require('./lib/payment-gateway');
 const { PlatformPaymentIntegrations } = require('./lib/platform-payment-integrations');
 const { completeWebhookPayment } = require('./lib/payment-settlement');
+const { beginWebhookDelivery, markWebhookProcessed, markWebhookFailed } = require('./lib/webhook-events');
 const NotificationService = require('./lib/notification-service');
 const { auditMiddleware, AuditLogger } = require('./lib/audit-logger');
 const { AuthServiceV2, cfg: authV2Cfg, clientIp: authClientIp } = require('./lib/auth-v2');
@@ -1347,24 +1348,8 @@ app.post('/api/webhooks/stripe', async (req, res) => {
       const { type, data } = event;
       if (!eventId) return res.status(400).json({ error: 'Webhook event ID is required' });
 
-      const inserted = await pool.query(
-        'INSERT INTO webhook_events (provider, event_id, event_type, processed) VALUES ($1, $2, $3, false) ON CONFLICT (event_id) DO NOTHING RETURNING id',
-        ['stripe', eventId, type]
-      );
-      if (!inserted.rows.length) {
-        const prior = await pool.query(
-          'SELECT processed FROM webhook_events WHERE provider = $1 AND event_id = $2',
-          ['stripe', eventId]
-        );
-        if (prior.rows[0] && prior.rows[0].processed) {
-          return res.json({ received: true, duplicate: true });
-        }
-      }
-
-      await pool.query(
-        'UPDATE webhook_events SET attempt_count = attempt_count + 1, last_attempt_at = NOW(), last_error = NULL WHERE provider = $1 AND event_id = $2',
-        ['stripe', eventId]
-      );
+      const delivery = await beginWebhookDelivery(pool, { provider: 'stripe', eventId, eventType: type });
+      if (delivery.duplicate) return res.json({ received: true, duplicate: true });
 
       if (type === 'checkout.session.completed') {
         const session = data;
@@ -1387,19 +1372,11 @@ app.post('/api/webhooks/stripe', async (req, res) => {
         }
       }
 
-      await pool.query(
-        'UPDATE webhook_events SET processed = true, processed_at = NOW(), response_status = 200, last_error = NULL WHERE provider = $1 AND event_id = $2',
-        ['stripe', eventId]
-      );
+      await markWebhookProcessed(pool, { provider: 'stripe', eventId });
       res.json({ received: true });
     } catch (err) {
       console.error('Stripe webhook processing failed:', err.message);
-      if (eventId) {
-        await pool.query(
-          'UPDATE webhook_events SET response_status = 500, last_error = $3 WHERE provider = $1 AND event_id = $2 AND processed = false',
-          ['stripe', eventId, 'Payment webhook processing failed']
-        ).catch(() => {});
-      }
+      await markWebhookFailed(pool, { provider: 'stripe', eventId }).catch(() => {});
       res.status(500).json({ error: 'Webhook processing failed; provider may retry' });
     }
   });
@@ -1416,24 +1393,8 @@ if (process.env.NODE_ENV !== 'production') {
       if (!data || !data.id) return res.status(400).json({ error: 'data.id required' });
       eventId = String(data.eventId || data.id);
 
-      const inserted = await pool.query(
-        'INSERT INTO webhook_events (provider, event_id, event_type, processed) VALUES ($1, $2, $3, false) ON CONFLICT (event_id) DO NOTHING RETURNING id',
-        ['mock', eventId, type || 'unknown']
-      );
-      if (!inserted.rows.length) {
-        const prior = await pool.query(
-          'SELECT processed FROM webhook_events WHERE provider = $1 AND event_id = $2',
-          ['mock', eventId]
-        );
-        if (prior.rows[0] && prior.rows[0].processed) {
-          return res.json({ received: true, duplicate: true });
-        }
-      }
-
-      await pool.query(
-        'UPDATE webhook_events SET attempt_count = attempt_count + 1, last_attempt_at = NOW(), last_error = NULL WHERE provider = $1 AND event_id = $2',
-        ['mock', eventId]
-      );
+      const delivery = await beginWebhookDelivery(pool, { provider: 'mock', eventId, eventType: type });
+      if (delivery.duplicate) return res.json({ received: true, duplicate: true });
 
       if (type === 'checkout.session.completed') {
         if (!data.metadata || !data.metadata.invoiceId || !data.metadata.customerId) {
@@ -1450,19 +1411,11 @@ if (process.env.NODE_ENV !== 'production') {
         if (!result.ok) throw new Error(result.reason || 'Mock payment settlement failed');
       }
 
-      await pool.query(
-        'UPDATE webhook_events SET processed = true, processed_at = NOW(), response_status = 200, last_error = NULL WHERE provider = $1 AND event_id = $2',
-        ['mock', eventId]
-      );
+      await markWebhookProcessed(pool, { provider: 'mock', eventId });
       res.json({ received: true });
     } catch (err) {
       console.error('Mock webhook processing failed:', err.message);
-      if (eventId) {
-        await pool.query(
-          'UPDATE webhook_events SET response_status = 500, last_error = $3 WHERE provider = $1 AND event_id = $2 AND processed = false',
-          ['mock', eventId, 'Payment webhook processing failed']
-        ).catch(() => {});
-      }
+      await markWebhookFailed(pool, { provider: 'mock', eventId }).catch(() => {});
       res.status(500).json({ error: 'Webhook processing failed; retry is safe' });
     }
   });
