@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
-import { listSessions, disconnectCustomer, coaCustomer } from '@/lib/api';
+import { Link } from 'react-router-dom';
+import { listSessions, disconnectCustomer, coaCustomer, blockCustomer, unblockCustomer } from '@/lib/api';
 import { type Session } from '@/lib/types';
 import { RefreshCw, Power, BarChart2 } from 'lucide-react';
 
@@ -7,17 +8,18 @@ export default function Sessions() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeOnly, setActiveOnly] = useState(true);
+  const [search, setSearch] = useState('');
 
   const loadSessions = useCallback(async () => {
     try {
-      const res = await listSessions({ active: activeOnly ? 'true' : undefined });
+      const res = await listSessions({ active: activeOnly ? 'true' : undefined, search: search.trim() || undefined });
       setSessions(res.data);
     } catch (err) {
       console.error(err);
     } finally {
       setLoading(false);
     }
-  }, [activeOnly]);
+  }, [activeOnly, search]);
 
   useEffect(() => {
     // This starts an asynchronous API request; state updates happen after the response.
@@ -32,6 +34,26 @@ export default function Sessions() {
       loadSessions();
     } catch (err: any) {
       alert(err.response?.data?.error || 'Failed to disconnect');
+    }
+  };
+
+  const handleBlock = async (id: string) => {
+    if (!confirm('Block this subscriber and disconnect all active sessions?')) return;
+    try {
+      await blockCustomer(id, 'Blocked from connected users');
+      loadSessions();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to block subscriber');
+    }
+  };
+
+  const handleUnblock = async (id: string) => {
+    if (!confirm('Unblock this subscriber? Expiry and overdue invoice checks still apply.')) return;
+    try {
+      await unblockCustomer(id);
+      loadSessions();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to unblock subscriber');
     }
   };
 
@@ -62,7 +84,10 @@ export default function Sessions() {
           <h2 className="text-2xl font-bold text-gray-900">Active Sessions</h2>
           <p className="text-gray-600">Monitor connected subscribers</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-3">
+          <input value={search} onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search user, IP, MAC or router"
+            className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm" />
           <label className="text-sm font-medium text-gray-600 flex items-center gap-2">
             <input
               type="checkbox"
@@ -101,8 +126,8 @@ export default function Sessions() {
           <thead className="bg-gray-50">
             <tr>
               <th className="px-6 py-3 font-medium text-gray-600 text-sm">Customer</th>
-              <th className="px-6 py-3 font-medium text-gray-600 text-sm">Device</th>
-              <th className="px-6 py-3 font-medium text-gray-600 text-sm">IP Address</th>
+              <th className="px-6 py-3 font-medium text-gray-600 text-sm">Router</th>
+              <th className="px-6 py-3 font-medium text-gray-600 text-sm">IP / MAC</th>
               <th className="px-6 py-3 font-medium text-gray-600 text-sm">Upload</th>
               <th className="px-6 py-3 font-medium text-gray-600 text-sm">Download</th>
               <th className="px-6 py-3 font-medium text-gray-600 text-sm">Started</th>
@@ -122,8 +147,8 @@ export default function Sessions() {
               sessions.map((s) => (
                 <tr key={s.id} className="hover:bg-gray-50">
                   <td className="px-6 py-4 font-medium text-gray-900">{s.customer_name}</td>
-                  <td className="px-6 py-4 text-gray-600">{s.device_name}</td>
-                  <td className="px-6 py-4 text-gray-600 font-mono">{s.framed_ip_address || '—'}</td>
+                  <td className="px-6 py-4 text-gray-600"><div>{s.device_name}</div><div className="text-xs text-gray-400">{s.router_ip || ''}</div></td>
+                  <td className="px-6 py-4 text-gray-600 font-mono"><div>{s.framed_ip_address || '—'}</div><div className="text-xs text-gray-400">{s.calling_station_id || 'MAC unknown'}</div></td>
                   <td className="px-6 py-4 text-gray-600">{formatBytes(s.output_octets)}</td>
                   <td className="px-6 py-4 text-gray-600">{formatBytes(s.input_octets)}</td>
                   <td className="px-6 py-4 text-gray-600 text-sm">
@@ -131,13 +156,21 @@ export default function Sessions() {
                   </td>
                   <td className="px-6 py-4 flex gap-2">
                     <button
-                      onClick={() => handleDisconnect(s.id)}
+                      onClick={() => handleDisconnect(s.customer_id)}
                       className="px-3 py-1 text-xs rounded bg-red-50 text-red-600 hover:bg-red-100"
                     >
                       <Power className="h-3 w-3" /> Kick
                     </button>
+                    {s.customer_status === 'active' ? (
+                      <button onClick={() => handleBlock(s.customer_id)}
+                        className="px-3 py-1 text-xs rounded bg-amber-50 text-amber-700 hover:bg-amber-100">Block</button>
+                    ) : s.customer_status === 'suspended' ? (
+                      <button onClick={() => handleUnblock(s.customer_id)}
+                        className="px-3 py-1 text-xs rounded bg-emerald-50 text-emerald-700 hover:bg-emerald-100">Unblock</button>
+                    ) : null}
+                    <Link to={`/customers/${s.customer_id}/activity`} className="px-3 py-1 text-xs rounded bg-blue-50 text-blue-700 hover:bg-blue-100">Activity</Link>
                     <button
-                      onClick={() => handleCoA(s.id, '1024k/512k')}
+                      onClick={() => handleCoA(s.customer_id, '1024k/512k')}
                       className="px-3 py-1 text-xs rounded bg-blue-50 text-blue-600 hover:bg-blue-100"
                     >
                       <BarChart2 className="h-3 w-3" /> CoA
