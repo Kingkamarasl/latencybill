@@ -11,7 +11,8 @@ const DEFAULTS: CaptivePortalSettings = {
   backgroundUrl: '',
   primaryColor: '#2563EB',
   termsText: '',
-  supportContact: ''
+  supportContact: '',
+  allowedLoginOrigins: []
 };
 
 export default function CaptivePortal() {
