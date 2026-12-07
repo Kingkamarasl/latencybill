@@ -1,0 +1,35 @@
+# Router recovery verification worker
+
+Router reboot and RouterOS upgrade commands are dispatched once by the API. A durable `router_recovery_check` job is then enqueued in the existing PostgreSQL automation queue. The worker performs **read-only** `systemHealth` checks and never repeats the maintenance command.
+
+## Production process requirement
+
+Run the existing automation worker as a separate, continuously running process using the same release, database, and runtime secrets as the API:
+
+```bash
+npm run automation:worker
+```
+
+The API process alone does not consume queued jobs. If the worker is not running, operations remain in `dispatched` until a worker is started. Configure this as a separate worker service/process in the hosting platform; do not replace the API's normal `npm start` command.
+
+The worker also processes the existing `expiry_cron` automation jobs, so deploy one or more worker instances only where the queue's shared PostgreSQL lease semantics are available. Multiple instances are safe to claim work concurrently.
+
+## Recovery behavior
+
+- The API atomically records the dispatch event and enqueues a tenant-scoped job after RouterOS accepts reboot/upgrade.
+- The first health check is delayed briefly to allow the router to restart.
+- The worker reconnects through the existing RouterOS service, including WireGuard tunnel routing.
+- It records `verified` only after live system data is returned.
+- Failed read-only checks are retried with a short bounded delay. After the configured ten attempts, the operation becomes `verification_timeout`.
+- A missing/deleted device or an operation already in a terminal state is safely skipped.
+- Lease expiry and `FOR UPDATE SKIP LOCKED` protect against concurrent workers and stale claims.
+
+## Operations and troubleshooting
+
+1. Confirm migrations `010_durable_automation_queue.sql` and `011_router_operation_history.sql` have been applied.
+2. Confirm the worker process is running and can connect to PostgreSQL.
+3. Check `automation_jobs` for `router_recovery_check` rows and their status/last_error.
+4. Check `router_operations` and `router_operation_events` for the user-facing audit state.
+5. If verification times out, inspect router reachability, RouterOS API enablement, API credentials, firewall rules, and WireGuard tunnel state. Do not repeat reboot/upgrade solely because verification timed out.
+
+No production router command is issued by the worker; only the original authenticated API action can dispatch maintenance.
