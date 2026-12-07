@@ -1482,7 +1482,6 @@ app.post('/api/vouchers/generate', authenticateToken, requireRole('admin', 'oper
       [planId, req.tenant.id]
     );
     if (!planResult.rows.length) {
-      client.release();
       return res.status(404).json({ error: 'Plan not found' });
     }
     const plan = planResult.rows[0];
