@@ -2943,6 +2943,7 @@ app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('adm
     if (['set', 'remove'].includes(op) && (!id || !/^\*[0-9A-Fa-f]+$/.test(String(id)))) {
       return res.status(400).json({ error: 'Valid RouterOS item id is required for set/remove' });
     }
+    if (['set', 'remove'].includes(op)) safeParameters.itemId = String(id).slice(0, 100);
     // Reuse the service's validation for allowlisted keys, control characters and length limits.
     routerosService.buildAttrWords(sectionDef, op === 'remove' ? 'set' : op, op === 'remove' ? {} : attrs);
 
