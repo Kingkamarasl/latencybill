@@ -30,6 +30,7 @@ const dgram = require('dgram');
 const path = require('path');
 const radius = require('radius');
 const { sendDisconnectRequest, sendCoARequest, initCoaSocket, closeCoaSocket } = require('./lib/radius-client');
+const { validateNetworkPolicyInput, policyAddressListName, buildRouterPolicyScript } = require('./lib/network-policy');
 const { generateSetupScript } = require('./lib/setup-script-generator');
 const wireguardService = require('./lib/wireguard-service');
 const { encryptSecret, decryptSecret } = require('./lib/crypto-service');
@@ -3629,10 +3630,13 @@ authServer.on('message', async (msg, rinfo) => {
 
     console.log(`[RADIUS AUTH] ${username} from ${rinfo.address}:${rinfo.port}`);
 
-    const customerResult = await pool.query(
-      "SELECT * FROM customers WHERE username = $1 AND status = 'active'",
-      [username]
-    );
+    const customerResult = await pool.query(`
+      SELECT c.*, p.address_list_name AS network_policy_address_list
+      FROM customers c
+      LEFT JOIN network_access_policies p
+        ON p.id = c.network_policy_id AND p.tenant_id = c.tenant_id AND p.is_active = TRUE
+      WHERE c.username = $1 AND c.status = 'active'
+    `, [username]);
 
     let responseCode = 'Access-Reject';
     let replyAttrs = [];
@@ -3666,6 +3670,10 @@ authServer.on('message', async (msg, rinfo) => {
 
           // Plan-driven MikroTik attributes (one VSA, multiple attributes)
           const mikrotikAttrs = [];
+          if (customer.network_policy_address_list) {
+            // RouterOS places the authenticated client's address in this firewall source list.
+            mikrotikAttrs.push(['Mikrotik-Address-List', customer.network_policy_address_list]);
+          }
           if (customer.plan_id) {
             const planResult = await pool.query('SELECT * FROM plans WHERE id = $1', [customer.plan_id]);
             if (planResult.rows.length > 0) {
