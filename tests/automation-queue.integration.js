@@ -75,6 +75,33 @@ async function main() {
     throw new Error('Dead-letter job was claimed again');
   }
 
+  // Expired worker leases are reclaimed; abandoned run history is finalized.
+  const crashed = await enqueueJob(pool, {
+    jobKey: 'expiry_cron', payload: {},
+    idempotencyKey: `${prefix}:crash-recovery`, maxAttempts: 2
+  });
+  ids.push(crashed.id);
+  const crashedClaim = await claimNextJob(pool, { workerId: 'integration-worker-crashed', leaseSeconds: 60 });
+  if (!crashedClaim || crashedClaim.id !== crashed.id) throw new Error('Could not claim crash-recovery job');
+  const abandonedRun = await pool.query(`
+    INSERT INTO automation_job_runs
+      (job_key, scope_key, status, attempt_count, max_attempts, idempotency_key, queue_job_id, started_at)
+    VALUES ('expiry_cron', 'all-tenants', 'running', 1, 2, $1, $2, NOW())
+    RETURNING id
+  `, [`${prefix}:abandoned-run`, crashed.id]);
+  await pool.query("UPDATE automation_jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", [crashed.id]);
+  const recovered = await claimNextJob(pool, { workerId: 'integration-worker-recovery', leaseSeconds: 60 });
+  if (!recovered || recovered.id !== crashed.id || recovered.attempt_count !== 2) {
+    throw new Error('Expired job lease was not reclaimed with an incremented attempt');
+  }
+  const abandoned = await pool.query('SELECT status FROM automation_job_runs WHERE id = $1', [abandonedRun.rows[0].id]);
+  if (abandoned.rows[0].status !== 'failed') throw new Error('Abandoned execution history was not marked failed');
+  if (await completeJob(pool, recovered.id, crashedClaim.lease_token)) {
+    throw new Error('A stale worker lease token was allowed to complete the reclaimed job');
+  }
+  const exhausted = await failJob(pool, recovered.id, recovered.lease_token, 'recovery attempt failed');
+  if (!exhausted || exhausted.status !== 'dead') throw new Error('Reclaimed job did not dead-letter after final attempt');
+
   // Invalid job types and payload keys are rejected before reaching the DB.
   let invalidType = false;
   try { await enqueueJob(pool, { jobKey: 'arbitrary_shell', payload: {}, idempotencyKey: `${prefix}:invalid` }); }
