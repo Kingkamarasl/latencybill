@@ -13,14 +13,16 @@ function check(name, cond) {
 }
 
 // --- Stub pool ---------------------------------------------------------------
-function makeStubPool({ balance = 100, customerRows = [] } = {}) {
+function makeStubPool({ balance = 100, customerRows = [], expiryDate = null, lockAcquired = true } = {}) {
   const queries = [];
   const client = {
     async query(sql, params) {
       queries.push({ sql, params });
+      if (/pg_try_advisory_xact_lock/.test(sql)) return { rows: [{ locked: lockAcquired }] };
       if (/FOR UPDATE/.test(sql)) {
-        return { rows: [{ credit_balance: balance, plan_id: 'p1', status: 'active' }] };
+        return { rows: [{ credit_balance: balance, plan_id: 'p1', status: 'active', expiry_date: expiryDate }] };
       }
+      if (/INSERT INTO invoices/.test(sql)) return { rows: [{ id: 'inv-auto-1', invoice_number: 'INV-AUTO-1' }] };
       if (/INSERT INTO wallet_transactions/.test(sql)) return { rows: [{ id: 'tx-1' }] };
       return { rows: [] };
     },
@@ -75,6 +77,72 @@ function findQuery(queries, pattern) {
     const tx = findQuery(pool.clientQueries, /INSERT INTO wallet_transactions/);
     check('wallet transaction records negative amount', tx && tx.params[2] === -10);
     check('wallet transaction references the invoice', tx && tx.params[4] === 'inv-1');
+  }
+
+  // --- renewPlan: invoice, debit and expiry are one idempotent transaction -----
+  {
+    const expiry = new Date('2026-12-10T10:00:00.000Z');
+    const pool = makeStubPool({ balance: 100, expiryDate: expiry });
+    const svc = new WalletService(pool);
+    const res = await svc.renewPlan({
+      customerId: 'cust-auto',
+      planPrice: 25,
+      tenantId: 'ten-auto',
+      billingCycle: 'monthly',
+      expectedExpiryDate: expiry,
+      invoice: {
+        planId: 'plan-auto',
+        amount: 25,
+        currency: 'USD',
+        tenantId: 'ten-auto',
+        description: 'Auto-renewal: Test plan',
+        issueDate: new Date('2026-12-07T00:00:00.000Z')
+      }
+    });
+    check('automatic renewal succeeds with invoice payload', res.success === true);
+    check('automatic renewal returns generated invoice id', res.invoiceId === 'inv-auto-1');
+    check('automatic renewal returns generated invoice number', res.invoiceNumber === 'INV-AUTO-1');
+    const invoiceInsert = findQuery(pool.clientQueries, /INSERT INTO invoices/);
+    const walletInsert = findQuery(pool.clientQueries, /INSERT INTO wallet_transactions/);
+    check('paid invoice is inserted in transaction', Boolean(invoiceInsert) && /'paid'/.test(invoiceInsert.sql));
+    check('wallet debit references generated invoice', walletInsert && walletInsert.params[4] === 'inv-auto-1');
+    check('per-customer advisory lock is acquired', findQuery(pool.clientQueries, /pg_try_advisory_xact_lock/).params[0] === 'wallet-renewal:ten-auto:cust-auto');
+    check('invoice and wallet debit share same client transaction', pool.clientQueries[0].sql === 'BEGIN' && pool.clientQueries[pool.clientQueries.length - 1].sql === 'COMMIT');
+  }
+
+  // --- renewPlan: stale candidate cannot be charged twice ----------------------
+  {
+    const currentExpiry = new Date('2026-12-11T10:00:00.000Z');
+    const pool = makeStubPool({ balance: 100, expiryDate: currentExpiry });
+    const svc = new WalletService(pool);
+    const res = await svc.renewPlan({
+      customerId: 'cust-stale',
+      planPrice: 15,
+      tenantId: 'ten-auto',
+      expectedExpiryDate: new Date('2026-12-10T10:00:00.000Z'),
+      invoice: { planId: 'p1', amount: 15, currency: 'USD', tenantId: 'ten-auto' }
+    });
+    check('stale renewal candidate is skipped', res.success === false);
+    check('stale renewal explains prior processing', /already been processed/.test(res.reason));
+    check('stale candidate creates no invoice', !findQuery(pool.clientQueries, /INSERT INTO invoices/));
+    check('stale candidate creates no wallet debit', !findQuery(pool.clientQueries, /INSERT INTO wallet_transactions/));
+    check('stale candidate rolls back transaction', pool.clientQueries.some(q => q.sql === 'ROLLBACK'));
+  }
+
+  // --- renewPlan: competing worker does not enter renewal transaction ----------
+  {
+    const pool = makeStubPool({ lockAcquired: false });
+    const svc = new WalletService(pool);
+    const res = await svc.renewPlan({
+      customerId: 'cust-busy',
+      planPrice: 10,
+      tenantId: 'ten-auto',
+      invoice: { planId: 'p1', amount: 10, currency: 'USD', tenantId: 'ten-auto' }
+    });
+    check('busy renewal lock is a safe no-op', res.success === false);
+    check('busy renewal lock has retryable reason', /in progress/.test(res.reason));
+    check('busy renewal does not query or debit customer', !findQuery(pool.clientQueries, /FROM customers/));
+    check('busy renewal creates no invoice', !findQuery(pool.clientQueries, /INSERT INTO invoices/));
   }
 
   // --- renewPlan: cycle defaults to monthly ------------------------------------
