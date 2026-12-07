@@ -1357,6 +1357,9 @@ app.post('/api/webhooks/stripe', async (req, res) => {
         if (!customerId || !invoiceId || !session.id || session.amount_total === undefined) {
           throw new Error('Completed checkout is missing required payment metadata');
         }
+        if (session.payment_status !== 'paid') {
+          throw new Error('Checkout session is not confirmed as paid by the provider');
+        }
         const currency = String(session.currency || PAYMENT_CURRENCY).toUpperCase();
         const amount = activeGateway.fromSmallestUnit(session.amount_total, currency);
         const result = await completeWebhookPayment(pool, {
