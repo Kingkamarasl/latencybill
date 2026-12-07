@@ -80,7 +80,7 @@
 4. The migration runner supports ordered SQL migrations in individual transactions. New migrations must follow its filename and rollback-comment convention.
 5. Existing smoke tests are chained by `npm test`; preserve and extend them rather than replacing them.
 
-## Acceptance gates for Stage 1
+## Stage 1 acceptance gates
 
 - Two workers attempting the same job cannot both claim it.
 - A repeated renewal attempt cannot create a second charge/debit or duplicate paid invoice.
@@ -94,11 +94,18 @@
 
 - [x] Confirm repository and default branch.
 - [x] Create isolated development branch.
-- [x] Review package scripts, migration runner, expiry job, and key server paths.
-- [ ] Record and run baseline test suite in an executable development environment.
-- [ ] Implement Stage 1 automation foundation.
-- [ ] Add migrations and automated regression tests.
-- [ ] Open a draft pull request after code and tests are ready.
+- [x] Review package scripts, migration runner, expiry job, wallet service, and key server paths.
+- [x] Add the staged implementation plan.
+- [x] Add a transaction-scoped PostgreSQL advisory-lock helper.
+- [x] Add and register offline smoke tests for lock acquisition, busy locks, rollback, and resource release.
+- [x] Add a GitHub Actions workflow for the automation and full regression suites.
+- [x] Open draft pull request #1 for review without merging.
+- [x] Run the new lock smoke test locally with Node.js 22; all 14 checks passed.
+- [ ] Obtain a GitHub Actions run result and execute the full existing regression suite.
+- [ ] Integrate the lock helper into the expiry/renewal worker.
+- [ ] Fix API-triggered expiry scope and tenant authorization.
+- [ ] Add idempotent renewal and notification deduplication.
+- [ ] Add and rehearse additive database migrations.
 
 ## Explicitly out of scope until separately approved
 
