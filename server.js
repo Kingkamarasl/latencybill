@@ -27,6 +27,8 @@ const bcrypt = require('bcryptjs');
 const { Pool } = require('pg');
 const { v4: uuidv4 } = require('uuid');
 const dgram = require('dgram');
+const net = require('net');
+const { createNetworkFlowCollector } = require('./lib/network-flow-collector');
 const path = require('path');
 const radius = require('radius');
 const { sendDisconnectRequest, sendCoARequest, initCoaSocket, closeCoaSocket } = require('./lib/radius-client');
@@ -72,6 +74,10 @@ const RADIUS_SECRET = process.env.RADIUS_SECRET || 'testing123';
 const RADIUS_AUTH_PORT = parseInt(process.env.RADIUS_AUTH_PORT, 10) || 1812;
 const RADIUS_ACCT_PORT = parseInt(process.env.RADIUS_ACCT_PORT, 10) || 1813;
 const COA_PORT = parseInt(process.env.COA_PORT, 10) || 3799;
+const NETFLOW_ENABLED = process.env.NETFLOW_ENABLED === 'true';
+const NETFLOW_PORT = parseInt(process.env.NETFLOW_PORT, 10) || 2055;
+const NETFLOW_BIND_ADDRESS = process.env.NETFLOW_BIND_ADDRESS || '0.0.0.0';
+const NETFLOW_ADVERTISED_HOST = process.env.NETFLOW_ADVERTISED_HOST || '';
 // How often routers should send Accounting Interim-Updates (seconds).
 // Keeps sessions fresh so stale-session detection can rely on updated_at.
 const ACCT_INTERIM_INTERVAL = parseInt(process.env.ACCT_INTERIM_INTERVAL, 10) || 60;
@@ -1051,13 +1057,89 @@ app.get('/api/devices/:id/unadopt-script', authenticateToken, requireRole('admin
 // ===========================================================================
 // SESSIONS
 // ===========================================================================
+// Network flow telemetry is separate from RADIUS accounting: it records IP/port/protocol
+// counters, not packet payloads or confirmed website/application identities.
+app.get('/api/network/telemetry/status', authenticateToken, requireStaff, async (req, res) => {
+  res.json({
+    enabled: NETFLOW_ENABLED,
+    listening: !!(networkFlowCollector && networkFlowCollector.stats.listening),
+    protocol: 'NetFlow v5',
+    udpPort: NETFLOW_PORT,
+    advertisedHostConfigured: net.isIP(NETFLOW_ADVERTISED_HOST) === 4,
+    stats: networkFlowCollector ? networkFlowCollector.stats : null
+  });
+});
+
+app.get('/api/network/flows', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const deviceId = req.query.deviceId ? String(req.query.deviceId) : null;
+    const customerId = req.query.customerId ? String(req.query.customerId) : null;
+    if (deviceId && !uuidPattern.test(deviceId)) return res.status(400).json({ error: 'Invalid deviceId' });
+    if (customerId && !uuidPattern.test(customerId)) return res.status(400).json({ error: 'Invalid customerId' });
+
+    const from = req.query.from ? new Date(String(req.query.from)) : new Date(Date.now() - 24 * 60 * 60 * 1000);
+    if (Number.isNaN(from.getTime())) return res.status(400).json({ error: 'Invalid from timestamp' });
+    if (from.getTime() < Date.now() - 30 * 24 * 60 * 60 * 1000) {
+      return res.status(400).json({ error: 'Flow queries are limited to the most recent 30 days' });
+    }
+    const limitValue = Number.parseInt(req.query.limit, 10);
+    const limit = Number.isFinite(limitValue) ? Math.max(1, Math.min(500, limitValue)) : 100;
+
+    const result = await pool.query(
+      'SELECT f.id, f.device_id, d.name AS device_name, f.customer_id, c.username AS customer_name, ' +
+      'f.exporter_ip, f.src_ip, f.dst_ip, f.src_port, f.dst_port, f.protocol, f.tcp_flags, f.tos, ' +
+      'f.packets, f.bytes, f.flow_started_at, f.flow_ended_at, f.received_at ' +
+      'FROM network_flows f JOIN mikrotik_devices d ON d.id = f.device_id AND d.tenant_id = f.tenant_id ' +
+      'LEFT JOIN customers c ON c.id = f.customer_id AND c.tenant_id = f.tenant_id ' +
+      'WHERE f.tenant_id = $1 AND f.received_at >= $2 ' +
+      'AND ($3::uuid IS NULL OR f.device_id = $3) AND ($4::uuid IS NULL OR f.customer_id = $4) ' +
+      'ORDER BY f.received_at DESC LIMIT $5',
+      [req.tenant.id, from.toISOString(), deviceId, customerId, limit]
+    );
+    res.json({ from: from.toISOString(), limit, flows: result.rows });
+  } catch (err) {
+    console.error('[NETFLOW API] Failed to list flows:', err.message);
+    res.status(500).json({ error: 'Failed to fetch network flows' });
+  }
+});
+
+app.get('/api/devices/:id/traffic-flow-setup', authenticateToken, requireRole('admin'), async (req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT id, name, ip_address, wg_tunnel_ip FROM mikrotik_devices WHERE id = $1 AND tenant_id = $2 AND is_active = true',
+      [req.params.id, req.tenant.id]
+    );
+    if (!result.rows.length) return res.status(404).json({ error: 'Device not found' });
+    if (!NETFLOW_ADVERTISED_HOST || net.isIP(NETFLOW_ADVERTISED_HOST) !== 4) {
+      return res.status(503).json({ error: 'Set NETFLOW_ADVERTISED_HOST to the collector IPv4 address before generating router setup commands' });
+    }
+    if (!NETFLOW_ENABLED) return res.status(503).json({ error: 'NetFlow collector is disabled; set NETFLOW_ENABLED=true and restart the service' });
+
+    const device = result.rows[0];
+    const script = [
+      '# LatencyBill NetFlow v5 export setup for ' + device.name,
+      '# Confirm the router can reach this collector over UDP ' + NETFLOW_PORT + ' before applying.',
+      '# Review /ip traffic-flow target print first to avoid duplicate targets.',
+      '/ip traffic-flow set enabled=yes interfaces=all',
+      '/ip traffic-flow target add dst-address=' + NETFLOW_ADVERTISED_HOST + ' port=' + NETFLOW_PORT + ' version=5',
+      '# Verify export with: /ip traffic-flow monitor duration=5'
+    ].join('\n');
+    res.json({ deviceId: device.id, collectorAddress: NETFLOW_ADVERTISED_HOST, udpPort: NETFLOW_PORT, version: 5, script });
+  } catch (err) {
+    console.error('[NETFLOW API] Failed to build setup script:', err.message);
+    res.status(500).json({ error: 'Failed to generate NetFlow setup commands' });
+  }
+});
+
 app.get('/api/sessions', authenticateToken, requireStaff, async (req, res) => {
   try {
     const { active } = req.query;
     let query = `
       SELECT s.id, s.session_id, s.calling_station_id, s.framed_ip_address,
              s.input_octets, s.output_octets, s.start_time, s.stop_time,
-             s.is_active, c.username AS customer_name, d.name AS device_name
+             s.is_active, c.id AS customer_id, c.status AS customer_status,
+             c.username AS customer_name, d.name AS device_name
       FROM sessions s
       JOIN customers c ON s.customer_id = c.id
       JOIN mikrotik_devices d ON s.device_id = d.id
@@ -2596,7 +2678,9 @@ app.post('/api/customers/:id/disconnect', authenticateToken, requireRole('admin'
     `, [customerId, session.device_id, session.session_id, success, success ? null : 'Failed to send', req.tenant.id]);
 
     // Mark session inactive
-    await pool.query('UPDATE sessions SET is_active = false, stop_time = NOW() WHERE session_id = $1', [session.session_id]);
+    if (success) {
+      await pool.query('UPDATE sessions SET is_active = false, stop_time = NOW() WHERE session_id = $1 AND tenant_id = $2', [session.session_id, req.tenant.id]);
+    }
 
     res.json({ success, message: success ? 'Disconnect sent' : 'Disconnect failed' });
   } catch (err) {
@@ -4020,6 +4104,15 @@ async function start() {
     // Binds UDP 3799 as the CoA/Disconnect source+reply socket
     await initCoaSocket();
 
+    if (NETFLOW_ENABLED) {
+      networkFlowCollector = createNetworkFlowCollector({
+        pool, port: NETFLOW_PORT, host: NETFLOW_BIND_ADDRESS
+      });
+      await networkFlowCollector.start();
+    } else {
+      console.log('[NETFLOW] Collector disabled (set NETFLOW_ENABLED=true to enable)');
+    }
+
     // HTTP server
     httpServer = app.listen(PORT, () => {
       console.log(`🚀 HTTP API listening on http://localhost:${PORT}`);
@@ -4062,6 +4155,7 @@ async function start() {
 
 let httpServer = null;
 let terminalGateway = null;
+let networkFlowCollector = null;
 let revertSweeper = null;
 
 start();
@@ -4076,6 +4170,9 @@ async function shutdown() {
   authServer.close();
   acctServer.close();
   closeCoaSocket();
+  if (networkFlowCollector) {
+    try { await networkFlowCollector.close(); } catch (_) {}
+  }
   if (httpServer) httpServer.close();
   try {
     await pool.end();

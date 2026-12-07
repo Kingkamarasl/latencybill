@@ -236,8 +236,55 @@ export type ConfigSectionName =
   | 'interfaces' | 'addresses' | 'firewall' | 'queues'
   | 'dhcp' | 'wireguard' | 'wireguardPeers' | 'capsmanConfigs';
 
+export interface NetworkFlowRecord {
+  id: number | string;
+  device_id: string;
+  device_name: string;
+  customer_id?: string | null;
+  customer_name?: string | null;
+  exporter_ip: string;
+  src_ip: string;
+  dst_ip: string;
+  src_port: number;
+  dst_port: number;
+  protocol: number;
+  tcp_flags?: number | null;
+  tos?: number | null;
+  packets: number | string;
+  bytes: number | string;
+  flow_started_at: string;
+  flow_ended_at: string;
+  received_at: string;
+}
+
+export interface NetworkTelemetryStats {
+  enabled: boolean;
+  listening: boolean;
+  receivedDatagrams: number;
+  acceptedDatagrams: number;
+  malformedDatagrams: number;
+  unknownExporters: number;
+  receivedFlows: number;
+  storedFlows: number;
+  duplicateFlows: number;
+  queueDrops: number;
+  lastReceivedAt?: string | null;
+  lastError?: string | null;
+}
+
+export interface NetworkTelemetryStatus {
+  enabled: boolean;
+  listening: boolean;
+  protocol: string;
+  udpPort: number;
+  advertisedHostConfigured: boolean;
+  stats: NetworkTelemetryStats | null;
+}
+
 export interface Session {
   id: string;
+  customer_id: string;
+  customer_status: string;
   session_id: string;
   calling_station_id?: string | null;
   framed_ip_address?: string | null;

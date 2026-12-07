@@ -1,9 +1,12 @@
 import { useState, useEffect, useCallback } from 'react';
-import { listSessions, disconnectCustomer, coaCustomer } from '@/lib/api';
+import { getAuth, listSessions, disconnectCustomer, coaCustomer, updateCustomer } from '@/lib/api';
 import { type Session } from '@/lib/types';
 import { RefreshCw, Power, BarChart2 } from 'lucide-react';
 
 export default function Sessions() {
+  const role = getAuth()?.user.role || '';
+  const canManage = role === 'admin' || role === 'operator';
+  const canApplyCoA = role === 'admin';
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeOnly, setActiveOnly] = useState(true);
@@ -41,6 +44,36 @@ export default function Sessions() {
       loadSessions();
     } catch (err: any) {
       alert(err.response?.data?.error || 'CoA failed');
+    }
+  };
+
+  const handleBlock = async (session: Session) => {
+    if (!confirm('Block ' + session.customer_name + ' and disconnect their current session?')) return;
+    try {
+      await updateCustomer(session.customer_id, { status: 'suspended' });
+      if (session.is_active) {
+        try {
+          const response = await disconnectCustomer(session.customer_id);
+          if (!response.data?.success) {
+            alert('Customer blocked, but the router did not confirm the disconnect. The account is suspended and future authentication will be denied.');
+          }
+        } catch {
+          alert('Customer blocked, but the current session could not be disconnected. The account is suspended and future authentication will be denied.');
+        }
+      }
+      await loadSessions();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to block customer');
+    }
+  };
+
+  const handleUnblock = async (session: Session) => {
+    if (!confirm('Restore access for ' + session.customer_name + '?')) return;
+    try {
+      await updateCustomer(session.customer_id, { status: 'active' });
+      await loadSessions();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Failed to restore customer access');
     }
   };
 
@@ -101,6 +134,7 @@ export default function Sessions() {
           <thead className="bg-gray-50">
             <tr>
               <th className="px-6 py-3 font-medium text-gray-600 text-sm">Customer</th>
+              <th className="px-6 py-3 font-medium text-gray-600 text-sm">Access</th>
               <th className="px-6 py-3 font-medium text-gray-600 text-sm">Device</th>
               <th className="px-6 py-3 font-medium text-gray-600 text-sm">IP Address</th>
               <th className="px-6 py-3 font-medium text-gray-600 text-sm">Upload</th>
@@ -112,16 +146,17 @@ export default function Sessions() {
           <tbody className="divide-y divide-gray-200">
             {loading ? (
               <tr>
-                <td colSpan={7} className="py-8 text-center text-gray-500">Loading...</td>
+                <td colSpan={8} className="py-8 text-center text-gray-500">Loading...</td>
               </tr>
             ) : sessions.length === 0 ? (
               <tr>
-                <td colSpan={7} className="py-8 text-center text-gray-500">No active sessions</td>
+                <td colSpan={8} className="py-8 text-center text-gray-500">No active sessions</td>
               </tr>
             ) : (
               sessions.map((s) => (
                 <tr key={s.id} className="hover:bg-gray-50">
                   <td className="px-6 py-4 font-medium text-gray-900">{s.customer_name}</td>
+                  <td className="px-6 py-4"><span className={s.customer_status === 'active' ? 'px-2 py-1 rounded-full text-xs font-medium bg-green-100 text-green-700' : 'px-2 py-1 rounded-full text-xs font-medium bg-red-100 text-red-700'}>{s.customer_status}</span></td>
                   <td className="px-6 py-4 text-gray-600">{s.device_name}</td>
                   <td className="px-6 py-4 text-gray-600 font-mono">{s.framed_ip_address || '—'}</td>
                   <td className="px-6 py-4 text-gray-600">{formatBytes(s.output_octets)}</td>
@@ -130,18 +165,27 @@ export default function Sessions() {
                     {new Date(s.start_time).toLocaleString()}
                   </td>
                   <td className="px-6 py-4 flex gap-2">
-                    <button
-                      onClick={() => handleDisconnect(s.id)}
-                      className="px-3 py-1 text-xs rounded bg-red-50 text-red-600 hover:bg-red-100"
-                    >
-                      <Power className="h-3 w-3" /> Kick
-                    </button>
-                    <button
-                      onClick={() => handleCoA(s.id, '1024k/512k')}
-                      className="px-3 py-1 text-xs rounded bg-blue-50 text-blue-600 hover:bg-blue-100"
-                    >
-                      <BarChart2 className="h-3 w-3" /> CoA
-                    </button>
+                    {canManage && (
+                      <button
+                        onClick={() => handleDisconnect(s.customer_id)}
+                        className="px-3 py-1 text-xs rounded bg-red-50 text-red-600 hover:bg-red-100"
+                      >
+                        <Power className="h-3 w-3" /> Kick
+                      </button>
+                    )}
+                    {canApplyCoA && (
+                      <button
+                        onClick={() => handleCoA(s.customer_id, '1024k/512k')}
+                        className="px-3 py-1 text-xs rounded bg-blue-50 text-blue-600 hover:bg-blue-100"
+                      >
+                        <BarChart2 className="h-3 w-3" /> CoA
+                      </button>
+                    )}
+                    {canManage && (s.customer_status === 'suspended' ? (
+                      <button onClick={() => handleUnblock(s)} className="px-3 py-1 text-xs rounded bg-green-50 text-green-700 hover:bg-green-100">Unblock</button>
+                    ) : (
+                      <button onClick={() => handleBlock(s)} className="px-3 py-1 text-xs rounded bg-amber-50 text-amber-800 hover:bg-amber-100">Block</button>
+                    ))}
                   </td>
                 </tr>
               ))

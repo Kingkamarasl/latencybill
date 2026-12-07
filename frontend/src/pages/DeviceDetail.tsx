@@ -27,6 +27,8 @@ const SECTIONS: Record<string, {
   wireguard: { label: 'WireGuard', columns: ['.id', 'name', 'listen-port', 'public-key', 'comment'], setKeys: ['comment', 'disabled', 'listen-port'] },
   wireguardPeers: { label: 'WG Peers', columns: ['.id', 'public-key', 'allowed-address', 'endpoint-address', 'endpoint-port', 'persistent-keepalive', 'comment'], addKeys: ['interface', 'public-key', 'allowed-address', 'endpoint-address', 'endpoint-port', 'persistent-keepalive', 'comment'], setKeys: ['allowed-address', 'endpoint-address', 'endpoint-port', 'persistent-keepalive', 'comment', 'disabled'], canRemove: true, risky: true },
   capsmanConfigs: { label: 'CAPsMAN Configs', columns: ['.id', 'name', 'ssid', 'channel', 'country'], setKeys: ['ssid', 'channel', 'country', 'tx-power', 'comment'] },
+  hotspotServers: { label: 'Hotspot Servers', columns: ['.id', 'name', 'interface', 'profile', 'address-pool', 'disabled'], setKeys: ['name', 'interface', 'profile', 'address-pool', 'idle-timeout', 'keepalive-timeout', 'login-timeout', 'disabled'], risky: true },
+  hotspotProfiles: { label: 'Captive Portal Profiles', columns: ['.id', 'name', 'dns-name', 'hotspot-address', 'html-directory', 'login-by', 'use-radius', 'radius-accounting'], setKeys: ['name', 'dns-name', 'hotspot-address', 'html-directory', 'html-directory-override', 'login-by', 'http-cookie-lifetime', 'use-radius', 'radius-accounting', 'radius-interim-update', 'rate-limit', 'split-user-domain', 'trial-uptime-limit', 'trial-uptime-reset', 'trial-user-profile'], risky: true },
 };
 
 type RecoveryVerification = {
@@ -575,6 +577,11 @@ export default function DeviceDetailPage() {
           {SECTIONS[section].risky && (
             <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded p-2">
               ⚠ Risky section: every change takes a pre-change snapshot and arms a 5-minute auto-revert (safe mode). Confirm the revert job in the Backups tab once verified.
+            </div>
+          )}
+          {(section === 'hotspotProfiles' || section === 'hotspotServers') && (
+            <div className="text-xs text-blue-800 bg-blue-50 border border-blue-200 rounded p-3">
+              <strong>Captive portal configuration:</strong> edit existing RouterOS Hotspot servers and login profiles, including DNS name, login methods, RADIUS authentication/accounting and session settings. Changes affect the selected router and are protected by a pre-change backup with a 5-minute auto-revert. Portal HTML assets remain in the router's configured HTML directory; this panel does not upload or replace those files.
             </div>
           )}
           <div className="bg-white rounded-xl shadow border border-gray-200 p-4 space-y-3">
