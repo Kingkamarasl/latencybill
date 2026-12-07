@@ -9,6 +9,7 @@ import {
   type ConfigBackupMeta, type ConfigBackup, type ConfigDiff,
   type RevertJob, type TerminalSession, type RouterOperation,
   type RouterFirmwareInventory, type RouterMaintenanceWindow, type RouterMaintenanceTaskType,
+  type NetworkFlowRecord, type NetworkTelemetryStatus,
 } from './types';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:3000';
@@ -157,6 +158,17 @@ export const listRevertJobs = (id: string) => api.get<RevertJob[]>(`/api/devices
 export const confirmRevertJob = (jid: string) => api.post<{ id: string; status: string }>(`/api/revert-jobs/${jid}/confirm`, {});
 export const revertNow = (jid: string) => api.post<Record<string, unknown>>(`/api/revert-jobs/${jid}/revert-now`, {});
 export const listTerminalSessions = (id: string) => api.get<TerminalSession[]>(`/api/devices/${id}/terminal-sessions`);
+
+// Network activity telemetry (NetFlow v5)
+export const getNetworkTelemetryStatus = () =>
+  api.get<NetworkTelemetryStatus>('/api/network/telemetry/status');
+export const listNetworkFlows = (params?: {
+  from?: string; deviceId?: string; customerId?: string; limit?: number;
+}) => api.get<{ from: string; limit: number; flows: NetworkFlowRecord[] }>('/api/network/flows', { params });
+export const getTrafficFlowSetup = (deviceId: string) =>
+  api.get<{ deviceId: string; collectorAddress: string; udpPort: number; version: number; script: string }>(
+    `/api/devices/${deviceId}/traffic-flow-setup`,
+  );
 
 // Sessions
 export const listSessions = (params?: { active?: string }) =>
