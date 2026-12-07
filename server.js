@@ -556,11 +556,13 @@ app.post('/api/customers', authenticateToken, requireRole('admin', 'operator'), 
 app.patch('/api/customers/:id', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
   try {
     const { status, plan_id, credit_balance, mac_address, expiry_date, grace_period_days, simultaneous_sessions, static_ip } = req.body;
+    if (status !== undefined) {
+      return res.status(400).json({ error: 'Use POST /api/customers/:id/access for audited block/unblock operations' });
+    }
     const updates = [];
     const values = [];
     let idx = 1;
 
-    if (status !== undefined) { updates.push(`status = $${idx++}`); values.push(status); }
     if (plan_id !== undefined) { updates.push(`plan_id = $${idx++}`); values.push(plan_id); }
     if (credit_balance !== undefined) { updates.push(`credit_balance = $${idx++}`); values.push(credit_balance); }
     if (mac_address !== undefined) { updates.push(`mac_address = $${idx++}`); values.push(mac_address); }
