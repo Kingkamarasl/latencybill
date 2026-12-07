@@ -1605,6 +1605,154 @@ app.post('/api/vouchers/redeem', authenticateToken, requireRole('customer'), asy
 });
 
 // ===========================================================================
+// CAPTIVE PORTAL — public tenant branding and authenticated settings
+// ===========================================================================
+function normalizePortalAssetUrl(value, fieldName) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string' || value.length > 2048) {
+    throw Object.assign(new Error(fieldName + ' must be a valid HTTPS URL'), { statusCode: 400 });
+  }
+  let parsed;
+  try { parsed = new URL(value); } catch (_) {
+    throw Object.assign(new Error(fieldName + ' must be a valid HTTPS URL'), { statusCode: 400 });
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw Object.assign(new Error(fieldName + ' must use HTTPS and cannot contain embedded credentials'), { statusCode: 400 });
+  }
+  return parsed.toString();
+}
+
+app.get('/api/portal/:subdomain/config', async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT t.name AS tenant_name, t.subdomain, t.brand_name, t.brand_logo_url,
+             t.brand_primary_color, t.contact_email, t.contact_phone,
+             COALESCE(s.enabled, TRUE) AS enabled,
+             COALESCE(s.portal_title, NULLIF(t.brand_name, ''), t.name, 'Wi-Fi access') AS portal_title,
+             COALESCE(s.welcome_message, 'Sign in to connect to the internet.') AS welcome_message,
+             COALESCE(s.logo_url, t.brand_logo_url) AS logo_url,
+             s.background_url,
+             COALESCE(s.primary_color, t.brand_primary_color, '#2563EB') AS primary_color,
+             s.terms_text,
+             COALESCE(s.support_contact, t.contact_phone, t.contact_email) AS support_contact
+      FROM tenants t
+      LEFT JOIN tenant_portal_settings s ON s.tenant_id = t.id
+      WHERE t.subdomain = $1
+      LIMIT 1
+    `, [String(req.params.subdomain || '').toLowerCase()]);
+    if (!result.rows.length || !result.rows[0].enabled) {
+      return res.status(404).json({ error: 'Captive portal is unavailable' });
+    }
+    res.set('Cache-Control', 'no-store');
+    const row = result.rows[0];
+    return res.json({
+      tenantName: row.tenant_name,
+      subdomain: row.subdomain,
+      title: row.portal_title,
+      welcomeMessage: row.welcome_message,
+      logoUrl: row.logo_url,
+      backgroundUrl: row.background_url,
+      primaryColor: /^#[0-9A-Fa-f]{6}$/.test(row.primary_color || '') ? row.primary_color : '#2563EB',
+      termsText: row.terms_text,
+      supportContact: row.support_contact
+    });
+  } catch (err) {
+    console.error('Public captive portal config failed:', err);
+    return res.status(500).json({ error: 'Could not load captive portal' });
+  }
+});
+
+app.get('/api/portal/settings', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT t.name AS tenant_name, t.subdomain, t.brand_name, t.brand_logo_url,
+             t.brand_primary_color, t.contact_email, t.contact_phone,
+             COALESCE(s.enabled, TRUE) AS enabled,
+             COALESCE(s.portal_title, NULLIF(t.brand_name, ''), t.name, 'Wi-Fi access') AS portal_title,
+             COALESCE(s.welcome_message, 'Sign in to connect to the internet.') AS welcome_message,
+             COALESCE(s.logo_url, t.brand_logo_url) AS logo_url,
+             s.background_url,
+             COALESCE(s.primary_color, t.brand_primary_color, '#2563EB') AS primary_color,
+             s.terms_text,
+             COALESCE(s.support_contact, t.contact_phone, t.contact_email) AS support_contact
+      FROM tenants t
+      LEFT JOIN tenant_portal_settings s ON s.tenant_id = t.id
+      WHERE t.id = $1
+    `, [req.tenant.id]);
+    if (!result.rows.length) return res.status(404).json({ error: 'Tenant not found' });
+    const row = result.rows[0];
+    return res.json({
+      enabled: row.enabled, title: row.portal_title, welcomeMessage: row.welcome_message,
+      logoUrl: row.logo_url, backgroundUrl: row.background_url,
+      primaryColor: /^#[0-9A-Fa-f]{6}$/.test(row.primary_color || '') ? row.primary_color : '#2563EB',
+      termsText: row.terms_text || '', supportContact: row.support_contact || '',
+      portalUrl: `${String(process.env.BASE_URL || '').replace(/\/$/, '')}/portal/${row.subdomain}`
+    });
+  } catch (err) {
+    console.error('Load captive portal settings failed:', err);
+    return res.status(500).json({ error: 'Failed to load captive portal settings' });
+  }
+});
+
+app.put('/api/portal/settings', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  try {
+    const body = req.body || {};
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    const welcomeMessage = typeof body.welcomeMessage === 'string' ? body.welcomeMessage.trim() : '';
+    const termsText = typeof body.termsText === 'string' ? body.termsText : '';
+    const supportContact = typeof body.supportContact === 'string' ? body.supportContact.trim() : '';
+    const primaryColor = typeof body.primaryColor === 'string' ? body.primaryColor.toUpperCase() : '#2563EB';
+    if (!title || title.length > 120) return res.status(400).json({ error: 'Portal title is required and must be 120 characters or fewer' });
+    if (!welcomeMessage || welcomeMessage.length > 500) return res.status(400).json({ error: 'Welcome message is required and must be 500 characters or fewer' });
+    if (termsText.length > 5000) return res.status(400).json({ error: 'Terms text must be 5000 characters or fewer' });
+    if (supportContact.length > 120) return res.status(400).json({ error: 'Support contact must be 120 characters or fewer' });
+    if (!/^#[0-9A-F]{6}$/.test(primaryColor)) return res.status(400).json({ error: 'Primary color must be a six-digit hex color' });
+    if (typeof body.enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be true or false' });
+
+    const logoUrl = normalizePortalAssetUrl(body.logoUrl, 'logoUrl');
+    const backgroundUrl = normalizePortalAssetUrl(body.backgroundUrl, 'backgroundUrl');
+    const result = await pool.query(`
+      INSERT INTO tenant_portal_settings
+        (tenant_id, enabled, portal_title, welcome_message, logo_url, background_url,
+         primary_color, terms_text, support_contact, updated_by, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+      ON CONFLICT (tenant_id) DO UPDATE SET
+        enabled = EXCLUDED.enabled,
+        portal_title = EXCLUDED.portal_title,
+        welcome_message = EXCLUDED.welcome_message,
+        logo_url = EXCLUDED.logo_url,
+        background_url = EXCLUDED.background_url,
+        primary_color = EXCLUDED.primary_color,
+        terms_text = EXCLUDED.terms_text,
+        support_contact = EXCLUDED.support_contact,
+        updated_by = EXCLUDED.updated_by,
+        updated_at = NOW()
+      RETURNING enabled, portal_title, welcome_message, logo_url, background_url,
+                primary_color, terms_text, support_contact, updated_at
+    `, [req.tenant.id, body.enabled, title, welcomeMessage, logoUrl, backgroundUrl,
+      primaryColor, termsText || null, supportContact || null, req.user.id]);
+    await pool.query(`
+      INSERT INTO audit_log
+        (actor_type, actor_id, actor_username, action, entity_type, tenant_id, new_values)
+      VALUES ('admin', $1, $2, 'captive_portal_update', 'captive_portal', $3, $4::jsonb)
+    `, [req.user.id, req.user.username || null, req.tenant.id, JSON.stringify({
+      enabled: body.enabled, title, primaryColor, hasLogo: Boolean(logoUrl), hasBackground: Boolean(backgroundUrl)
+    })]);
+    const row = result.rows[0];
+    return res.json({
+      enabled: row.enabled, title: row.portal_title, welcomeMessage: row.welcome_message,
+      logoUrl: row.logo_url, backgroundUrl: row.background_url, primaryColor: row.primary_color,
+      termsText: row.terms_text || '', supportContact: row.support_contact || '',
+      updatedAt: row.updated_at
+    });
+  } catch (err) {
+    if (err.statusCode === 400) return res.status(400).json({ error: err.message });
+    console.error('Save captive portal settings failed:', err);
+    return res.status(500).json({ error: 'Failed to save captive portal settings' });
+  }
+});
+
+// ===========================================================================
 // CUSTOMER PORTAL (self-service)
 // ===========================================================================
 app.get('/api/customer/me', authenticateToken, async (req, res) => {
