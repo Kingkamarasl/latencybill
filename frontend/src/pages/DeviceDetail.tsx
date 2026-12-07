@@ -496,10 +496,10 @@ export default function DeviceDetailPage() {
                             .slice(0, 6).map(([key, value]) => `${key.slice(5)}=${value}`).join(' · ')}
                         </div>
                       )}
-                      {operation.action === 'configMutation' && operation.result_summary?.preChangeBackupId && (
+                      {operation.action === 'configMutation' && Boolean(operation.result_summary?.preChangeBackupId) && (
                         <div className="text-xs text-blue-700">Pre-change backup: {String(operation.result_summary.preChangeBackupId)}</div>
                       )}
-                      {operation.action === 'configMutation' && operation.result_summary?.revertJobId && (
+                      {operation.action === 'configMutation' && Boolean(operation.result_summary?.revertJobId) && (
                         <div className="text-xs text-blue-700">Automatic rollback job: {String(operation.result_summary.revertJobId)}</div>
                       )}
                       {operation.error_message && <div className="text-xs text-red-600">{operation.error_message}</div>}
