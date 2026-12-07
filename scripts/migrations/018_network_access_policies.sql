@@ -3,6 +3,8 @@
 --
 -- rollback (after removing policy assignments):
 --   DROP INDEX IF EXISTS customers_tenant_network_policy_idx;
+--   ALTER TABLE sessions DROP COLUMN IF EXISTS network_policy_id;
+--   DROP INDEX IF EXISTS sessions_tenant_network_policy_active_idx;
 --   ALTER TABLE customers DROP COLUMN IF EXISTS network_policy_id;
 --   DROP TABLE IF EXISTS network_access_policies;
 
@@ -25,6 +27,13 @@ CREATE TABLE IF NOT EXISTS network_access_policies (
 ALTER TABLE customers
   ADD COLUMN IF NOT EXISTS network_policy_id UUID
   REFERENCES network_access_policies(id) ON DELETE SET NULL;
+
+ALTER TABLE sessions
+  ADD COLUMN IF NOT EXISTS network_policy_id UUID
+  REFERENCES network_access_policies(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS sessions_tenant_network_policy_active_idx
+  ON sessions (tenant_id, network_policy_id, is_active);
 
 CREATE INDEX IF NOT EXISTS customers_tenant_network_policy_idx
   ON customers (tenant_id, network_policy_id);
