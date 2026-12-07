@@ -1052,33 +1052,51 @@ app.get('/api/invoices', authenticateToken, requireStaff, async (req, res) => {
 // Create a payment intent / checkout session for an invoice
 app.post('/api/payments/create', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
   try {
-    const { invoiceId, amount, successUrl, cancelUrl, description } = req.body;
+    const { invoiceId, amount, successUrl, cancelUrl, description } = req.body || {};
+    if (!invoiceId) return res.status(400).json({ error: 'invoiceId is required' });
 
-    if (!invoiceId || amount === undefined) {
-      return res.status(400).json({ error: 'invoiceId and amount are required' });
-    }
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return res.status(400).json({ error: 'amount must be a positive number' });
-    }
-
-    // Verify invoice exists in THIS tenant and is unpaid
+    // Invoice data, not browser input, is authoritative for the checkout amount.
     const invoiceResult = await pool.query(
       'SELECT i.*, c.id AS customer_id FROM invoices i JOIN customers c ON i.customer_id = c.id WHERE i.id = $1 AND i.tenant_id = $2',
       [invoiceId, req.tenant.id]
     );
-    if (invoiceResult.rows.length === 0) {
-      return res.status(404).json({ error: 'Invoice not found' });
-    }
+    if (invoiceResult.rows.length === 0) return res.status(404).json({ error: 'Invoice not found' });
     const invoice = invoiceResult.rows[0];
-    if (invoice.status === 'paid') {
-      return res.status(409).json({ error: 'Invoice already paid' });
+    if (invoice.status === 'paid' || invoice.status === 'void') {
+      return res.status(409).json({ error: invoice.status === 'paid' ? 'Invoice already paid' : 'Invoice is void' });
     }
 
-    const idempotencyKey = `inv_${invoiceId}_${uuidv4()}`;
+    const totals = await pool.query(
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND tenant_id = $2 AND status = 'completed'",
+      [invoiceId, req.tenant.id]
+    );
+    const paid = Number(totals.rows[0].paid || 0);
+    const invoiceTotal = Number(invoice.amount);
+    const outstanding = Number((invoiceTotal - paid).toFixed(2));
+    if (!Number.isFinite(invoiceTotal) || invoiceTotal <= 0 || outstanding <= 0) {
+      return res.status(409).json({ error: 'Invoice has no outstanding balance' });
+    }
 
+    // Keep backwards compatibility with clients sending amount, but reject
+    // any attempt to underpay/overpay by changing the browser payload.
+    if (amount !== undefined) {
+      const requestedAmount = Number(amount);
+      if (!Number.isFinite(requestedAmount) || Number(requestedAmount.toFixed(2)) !== outstanding) {
+        return res.status(400).json({ error: 'Payment amount does not match the invoice balance' });
+      }
+    }
+
+    const invoiceCurrency = String(invoice.currency || PAYMENT_CURRENCY).toUpperCase();
+    if (invoiceCurrency !== String(paymentGateway.currency || PAYMENT_CURRENCY).toUpperCase()) {
+      return res.status(409).json({ error: 'The active payment gateway is not configured for this invoice currency' });
+    }
+
+    // Stable key for the invoice balance: concurrent/retried requests resolve
+    // to the same provider checkout rather than creating multiple charges.
+    const amountUnits = paymentGateway.toSmallestUnit(outstanding, invoiceCurrency);
+    const idempotencyKey = `inv_${invoiceId}_${invoiceCurrency}_${amountUnits}`;
     const payment = await paymentGateway.createPayment({
-      amount: numericAmount,
+      amount: outstanding,
       customerId: invoice.customer_id,
       invoiceId,
       idempotencyKey,
@@ -1089,22 +1107,37 @@ app.post('/api/payments/create', authenticateToken, requireRole('admin', 'operat
       }
     });
 
-    // Store pending payment record
     await pool.query(`
-      INSERT INTO payments (invoice_id, customer_id, amount, currency, method, provider, intent_id, idempotency_key, status, tenant_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9)
-    `, [invoiceId, invoice.customer_id, numericAmount, PAYMENT_CURRENCY, payment.provider, payment.provider, payment.intentId, idempotencyKey, req.tenant.id]);
+      INSERT INTO payments
+        (invoice_id, customer_id, amount, currency, method, provider, intent_id, idempotency_key, status, tenant_id)
+      VALUES ($1, $2, $3, $4, 'card', $5, $6, $7, 'pending', $8)
+      ON CONFLICT (idempotency_key) DO NOTHING
+    `, [invoiceId, invoice.customer_id, outstanding, invoiceCurrency, payment.provider, payment.intentId, idempotencyKey, req.tenant.id]);
+
+    const stored = await pool.query(
+      'SELECT invoice_id, customer_id, amount, currency, provider, intent_id, status, tenant_id FROM payments WHERE idempotency_key = $1',
+      [idempotencyKey]
+    );
+    const attempt = stored.rows[0];
+    if (!attempt || String(attempt.invoice_id) !== String(invoiceId) ||
+        String(attempt.customer_id) !== String(invoice.customer_id) ||
+        String(attempt.tenant_id) !== String(req.tenant.id) ||
+        Number(attempt.amount).toFixed(2) !== outstanding.toFixed(2) ||
+        String(attempt.currency).toUpperCase() !== invoiceCurrency ||
+        attempt.provider !== payment.provider || attempt.intent_id !== payment.intentId) {
+      return res.status(409).json({ error: 'A conflicting payment attempt already exists for this invoice balance' });
+    }
 
     res.json({
       paymentId: payment.intentId,
       checkoutUrl: payment.checkoutUrl,
-      amount: payment.amount,
-      currency: payment.currency,
+      amount: outstanding,
+      currency: invoiceCurrency,
       provider: payment.provider,
       idempotencyKey
     });
   } catch (err) {
-    console.error(err);
+    console.error('Payment checkout failed:', err.message);
     res.status(500).json({ error: 'Failed to create payment' });
   }
 });
@@ -1226,7 +1259,7 @@ async function completeWebhookPayment({ provider, invoiceId, customerId, amount,
     await client.query('BEGIN');
 
     const invoiceResult = await client.query(
-      'SELECT id, customer_id, tenant_id, amount, status FROM invoices WHERE id = $1 FOR UPDATE',
+      'SELECT id, customer_id, tenant_id, amount, currency, status FROM invoices WHERE id = $1 FOR UPDATE',
       [invoiceId]
     );
     if (invoiceResult.rows.length === 0) {
@@ -1235,32 +1268,66 @@ async function completeWebhookPayment({ provider, invoiceId, customerId, amount,
     }
     const invoice = invoiceResult.rows[0];
 
-    // Don't trust webhook metadata blindly: the payment must reference the
-    // invoice's own customer.
     if (String(invoice.customer_id) !== String(customerId)) {
       await client.query('ROLLBACK');
       return { ok: false, reason: 'Customer does not match invoice' };
     }
+    if (invoice.status === 'void') {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'Invoice is void' };
+    }
 
-    const existingPayment = await client.query('SELECT id FROM payments WHERE intent_id = $1', [intentId]);
-    if (existingPayment.rows.length === 0) {
-      await client.query(`
-        INSERT INTO payments (invoice_id, customer_id, amount, currency, method, provider, intent_id, idempotency_key, status, tenant_id)
-        VALUES ($1, $2, $3, $4, 'card', $5, $6, $7, 'completed', $8)
-      `, [invoiceId, customerId, amount, currency, provider, intentId, `${provider}_${intentId}`, invoice.tenant_id]);
+    // A verified provider event must correspond to a pending checkout created
+    // by this application. Metadata alone is never sufficient to settle an invoice.
+    const paymentResult = await client.query(
+      `SELECT id, invoice_id, customer_id, tenant_id, amount, currency, provider, intent_id, status
+       FROM payments
+       WHERE intent_id = $1 AND provider = $2 AND invoice_id = $3
+       FOR UPDATE`,
+      [intentId, provider, invoiceId]
+    );
+    if (!paymentResult.rows.length) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'No matching pending payment attempt' };
+    }
+    const pending = paymentResult.rows[0];
+    if (pending.status === 'completed') {
+      await client.query('COMMIT');
+      return { ok: true, duplicate: true, invoicePaid: invoice.status === 'paid' };
+    }
+    if (pending.status !== 'pending' ||
+        String(pending.customer_id) !== String(customerId) ||
+        String(pending.tenant_id) !== String(invoice.tenant_id) ||
+        Number(pending.amount).toFixed(2) !== Number(amount).toFixed(2) ||
+        String(pending.currency).toUpperCase() !== String(currency).toUpperCase() ||
+        String(invoice.currency || 'USD').toUpperCase() !== String(currency).toUpperCase()) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'Payment amount, currency, customer, or tenant does not match the pending attempt' };
+    }
 
+    await client.query(
+      "UPDATE payments SET status = 'completed', paid_at = NOW() WHERE id = $1 AND status = 'pending'",
+      [pending.id]
+    );
+
+    const totals = await client.query(
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND tenant_id = $2 AND status = 'completed'",
+      [invoiceId, invoice.tenant_id]
+    );
+    const fullyPaid = Number(totals.rows[0].paid || 0) >= Number(invoice.amount);
+    if (fullyPaid) {
       await client.query(
-        "UPDATE invoices SET status = 'paid', paid_date = NOW() WHERE id = $1 AND status != 'paid'",
-        [invoiceId]
+        "UPDATE invoices SET status = 'paid', paid_date = NOW() WHERE id = $1 AND tenant_id = $2 AND status != 'paid'",
+        [invoiceId, invoice.tenant_id]
       );
       await client.query(
-        "UPDATE customers SET status = 'active', updated_at = NOW() WHERE id = $1",
-        [customerId]
+        "UPDATE customers SET status = 'active', updated_at = NOW() WHERE id = $1 AND tenant_id = $2",
+        [customerId, invoice.tenant_id]
       );
     }
 
     await client.query('COMMIT');
-    return { ok: true, duplicate: existingPayment.rows.length > 0 };
+    return { ok: true, duplicate: false, invoicePaid: fullyPaid };
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
