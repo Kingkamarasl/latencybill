@@ -28,6 +28,10 @@ services:
       RADIUS_AUTH_PORT: 1812
       RADIUS_ACCT_PORT: 1813
       COA_PORT: 3799
+      NETFLOW_ENABLED: ${NETFLOW_ENABLED:-false}
+      NETFLOW_BIND_ADDRESS: ${NETFLOW_BIND_ADDRESS:-0.0.0.0}
+      NETFLOW_PORT: ${NETFLOW_PORT:-2055}
+      NETFLOW_ADVERTISED_HOST: ${NETFLOW_ADVERTISED_HOST:-}
       ADMIN_USER: ${ADMIN_USER:-admin}
       ADMIN_PASS: ${ADMIN_PASS}
       JWT_SECRET: ${JWT_SECRET}
@@ -87,6 +91,7 @@ services:
       - "1812:1812/udp"
       - "1813:1813/udp"
       - "3799:3799/udp"
+      - "${NETFLOW_PORT:-2055}:${NETFLOW_PORT:-2055}/udp"
     cap_add:
       - NET_BIND_SERVICE
     restart: unless-stopped
