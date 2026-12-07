@@ -479,8 +479,29 @@ export default function DeviceDetailPage() {
                 {operations.slice(0, 20).map(operation => (
                   <div key={operation.id} className="py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
                     <div>
-                      <div className="font-medium text-gray-800">{operation.action} <span className="text-gray-400 font-normal">· {operation.actor_name || 'Unknown operator'}</span></div>
+                      <div className="font-medium text-gray-800">
+                        {operation.action === 'configMutation'
+                          ? `${operation.parameters.section || 'Router'} · ${operation.parameters.op || 'configuration change'}`
+                          : operation.action}
+                        <span className="text-gray-400 font-normal"> · {operation.actor_name || 'Unknown operator'}</span>
+                      </div>
                       <div className="text-xs text-gray-500">{new Date(operation.requested_at).toLocaleString()}</div>
+                      {operation.action === 'configMutation' && operation.parameters.itemId && (
+                        <div className="text-xs text-gray-500">RouterOS item: {operation.parameters.itemId}</div>
+                      )}
+                      {operation.action === 'configMutation' && Object.entries(operation.parameters)
+                        .filter(([key]) => key.startsWith('attr_')).length > 0 && (
+                        <div className="text-xs text-gray-500">
+                          Changed: {Object.entries(operation.parameters).filter(([key]) => key.startsWith('attr_'))
+                            .slice(0, 6).map(([key, value]) => `${key.slice(5)}=${value}`).join(' · ')}
+                        </div>
+                      )}
+                      {operation.action === 'configMutation' && operation.result_summary?.preChangeBackupId && (
+                        <div className="text-xs text-blue-700">Pre-change backup: {String(operation.result_summary.preChangeBackupId)}</div>
+                      )}
+                      {operation.action === 'configMutation' && operation.result_summary?.revertJobId && (
+                        <div className="text-xs text-blue-700">Automatic rollback job: {String(operation.result_summary.revertJobId)}</div>
+                      )}
                       {operation.error_message && <div className="text-xs text-red-600">{operation.error_message}</div>}
                       {operation.verification_message && <div className="text-xs text-gray-500">{operation.verification_message}</div>}
                       {operation.verified_version && <div className="text-xs text-gray-500">RouterOS {operation.verified_version}{operation.verified_uptime ? ' · Uptime ' + operation.verified_uptime : ''}</div>}
