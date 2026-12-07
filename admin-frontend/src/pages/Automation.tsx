@@ -56,7 +56,7 @@ export default function Automation() {
     }
   }, [status, jobKey]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load(); }, []); // Initial load; filters apply only on explicit submit
 
   const openJob = async (id: string) => {
     try {
