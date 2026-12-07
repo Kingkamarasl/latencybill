@@ -19,6 +19,7 @@ import {
   Bell,
   Search,
   ChevronDown,
+  ShieldCheck,
 } from 'lucide-react';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { clearAuth, getAuth, getFeatureFlags } from '@/lib/api';
@@ -47,6 +48,7 @@ const GROUPED_NAV = [
       { name: 'Devices', href: '/devices', icon: Wifi },
       { name: 'Maintenance', href: '/network/maintenance', icon: Router },
       { name: 'Sessions', href: '/sessions', icon: Activity },
+      { name: 'Network Policies', href: '/network/policies', icon: ShieldCheck },
       { name: 'Bandwidth', href: '/bandwidth', icon: Activity },
       { name: 'Alerts', href: '/alerts', icon: Bell },
     ],
