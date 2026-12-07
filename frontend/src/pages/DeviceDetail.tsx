@@ -239,6 +239,13 @@ export default function DeviceDetailPage() {
   if (!detail) return <div className="text-gray-500">Loading…</div>;
 
   const { device, diagnostics } = detail;
+  const healthResource = actionResult?.action === 'systemHealth' && actionResult.data.resource && typeof actionResult.data.resource === 'object'
+    ? actionResult.data.resource as Record<string, unknown> : {};
+  const boardHealth = actionResult?.action === 'systemHealth' && actionResult.data.boardHealth && typeof actionResult.data.boardHealth === 'object'
+    ? actionResult.data.boardHealth as Record<string, unknown> : {};
+  const systemClock = actionResult?.action === 'systemHealth' && actionResult.data.clock && typeof actionResult.data.clock === 'object'
+    ? actionResult.data.clock as Record<string, unknown> : {};
+  const memoryMb = (value: unknown) => Number.isFinite(Number(value)) ? `${(Number(value) / 1048576).toFixed(0)} MB` : 'Not reported';
   const tabs: { key: Tab; label: string }[] = [
     { key: 'overview', label: 'Overview' },
     { key: 'discovered', label: 'Discovered devices' },
@@ -319,6 +326,7 @@ export default function DeviceDetailPage() {
             <h4 className="font-semibold text-gray-800">Router actions</h4>
             <div className="flex flex-wrap gap-2">
               <button disabled={busy} onClick={() => handleAction('checkUpgrade')} className="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200 text-xs">Check firmware</button>
+              <button disabled={busy} onClick={() => handleAction('systemHealth')} className="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200 text-xs">Live system health</button>
               <button disabled={busy} onClick={() => handleAction('installUpgrade', { confirm: true }, 'Install firmware upgrade? The router WILL reboot. A pre-upgrade snapshot is taken first.')} className="px-3 py-1.5 rounded bg-orange-50 text-orange-700 hover:bg-orange-100 text-xs">Upgrade firmware</button>
               <button disabled={busy} onClick={() => {
                 const name = prompt('New router identity name:');
@@ -335,11 +343,26 @@ export default function DeviceDetailPage() {
               <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs text-blue-900 space-y-2">
                 <div className="font-semibold">
                   {actionResult.action === 'checkUpgrade' ? 'RouterOS update check result' :
+                    actionResult.action === 'systemHealth' ? 'Live RouterOS system health' :
                     actionResult.action === 'installUpgrade' ? 'RouterOS upgrade request accepted' :
                     actionResult.action === 'reboot' ? 'Router reboot request accepted' :
                     `Action result: ${actionResult.action}`}
                 </div>
-                {actionResult.action === 'checkUpgrade' ? (
+                {actionResult.action === 'systemHealth' ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>Router identity: <strong>{String(actionResult.data.identity && typeof actionResult.data.identity === 'object' ? (actionResult.data.identity as Record<string, unknown>).name || device.name : device.name)}</strong></div>
+                    <div>RouterOS: <strong>{String(healthResource.version || device.version || 'Not reported')}</strong></div>
+                    <div>Board: <strong>{String(healthResource['board-name'] || device.model || 'Not reported')}</strong></div>
+                    <div>Uptime: <strong>{String(healthResource.uptime || 'Not reported')}</strong></div>
+                    <div>CPU load: <strong>{String(healthResource['cpu-load'] ?? 'Not reported')}{healthResource['cpu-load'] !== undefined ? '%' : ''}</strong></div>
+                    <div>Free memory: <strong>{memoryMb(healthResource['free-memory'])}</strong></div>
+                    <div>Total memory: <strong>{memoryMb(healthResource['total-memory'])}</strong></div>
+                    <div>Temperature: <strong>{String(boardHealth.temperature || healthResource.temperature || 'Not supported')}</strong></div>
+                    <div>Voltage: <strong>{String(boardHealth.voltage || 'Not supported')}</strong></div>
+                    <div>Router clock: <strong>{String(systemClock.time || 'Not reported')} {String(systemClock.date || '')}</strong></div>
+                    {actionResult.data.partial === true && <div className="sm:col-span-2 text-amber-700">Some health fields are not supported or unavailable on this router.</div>}
+                  </div>
+                ) : actionResult.action === 'checkUpgrade' ? (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <div>Installed version: <strong>{String(actionResult.data.installedVersion || device.version || 'Not reported')}</strong></div>
                     <div>Latest version: <strong>{String(actionResult.data.latestVersion || 'Not reported')}</strong></div>
