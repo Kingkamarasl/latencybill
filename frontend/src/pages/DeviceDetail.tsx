@@ -5,6 +5,7 @@ import {
   getConfigSection, mutateConfigSection,
   listBackups, takeBackup, getBackup, diffBackups, restoreBackup,
   listRevertJobs, confirmRevertJob, revertNow, listTerminalSessions,
+  listRouterOperations, recordRouterOperationVerification,
 } from '@/lib/api';
 import {
   type DeviceDetail, type DeviceDiscovery, type RouterRecord, type DiscoverySource,
@@ -151,6 +152,16 @@ export default function DeviceDetailPage() {
   const [viewing, setViewing] = useState<{ label?: string | null; contents: string } | null>(null);
   const [revertJobs, setRevertJobs] = useState<RevertJob[]>([]);
   const [sessions, setSessions] = useState<TerminalSession[]>([]);
+  const [operations, setOperations] = useState<RouterOperation[]>([]);
+
+  const loadOperations = useCallback(async () => {
+    try {
+      const res = await listRouterOperations(id);
+      setOperations(res.data);
+    } catch {
+      // Operation history is additive; keep the rest of the router page usable if unavailable.
+    }
+  }, [id]);
 
   const loadDetail = useCallback(async () => {
     try {
@@ -166,7 +177,8 @@ export default function DeviceDetailPage() {
     // Load the selected router from the API when its id changes.
     // oxlint-disable-next-line react/set-state-in-effect
     loadDetail();
-  }, [loadDetail]);
+    loadOperations();
+  }, [loadDetail, loadOperations]);
 
   useEffect(() => {
     if (tab === 'discovered' && !discovery) {
@@ -223,9 +235,28 @@ export default function DeviceDetailPage() {
         });
         const verification = await verifyRouterRecovery(id);
         setActionResult({ action, data: res.data, verification });
+        const operationId = typeof res.data.operationId === 'string' ? res.data.operationId : null;
+        if (operationId) {
+          try {
+            await recordRouterOperationVerification(id, operationId, {
+              status: verification.status === 'online' ? 'verified' : 'verification_timeout',
+              attempts: verification.attempts,
+              version: verification.version,
+              uptime: verification.uptime,
+              message: verification.message,
+            });
+          } catch {
+            setActionResult({
+              action, data: res.data,
+              verification: { ...verification, message: verification.message + ' Recovery result could not be saved to operation history.' }
+            });
+          }
+        }
+        await loadOperations();
         if (verification.status === 'online') await loadDetail();
       } else {
         setActionResult({ action, data: res.data });
+        await loadOperations();
         await loadDetail();
       }
     } catch (err: any) {
@@ -454,6 +485,35 @@ export default function DeviceDetailPage() {
                   </>
                 )}
                 <button onClick={() => setActionResult(null)} className="text-blue-700 underline">Dismiss</button>
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white rounded-xl shadow border border-gray-200 p-4 text-sm lg:col-span-2">
+            <div className="flex items-center justify-between mb-2">
+              <h4 className="font-semibold text-gray-800">Router operation history</h4>
+              <button onClick={loadOperations} className="text-xs text-blue-700 hover:underline">Refresh history</button>
+            </div>
+            {operations.length === 0 ? (
+              <p className="text-sm text-gray-400 py-2">No recorded router maintenance actions yet.</p>
+            ) : (
+              <div className="divide-y divide-gray-100">
+                {operations.slice(0, 20).map(operation => (
+                  <div key={operation.id} className="py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                    <div>
+                      <div className="font-medium text-gray-800">{operation.action} <span className="text-gray-400 font-normal">· {operation.actor_name || 'Unknown operator'}</span></div>
+                      <div className="text-xs text-gray-500">{new Date(operation.requested_at).toLocaleString()}</div>
+                      {operation.error_message && <div className="text-xs text-red-600">{operation.error_message}</div>}
+                      {operation.verification_message && <div className="text-xs text-gray-500">{operation.verification_message}</div>}
+                      {operation.verified_version && <div className="text-xs text-gray-500">RouterOS {operation.verified_version}{operation.verified_uptime ? ' · Uptime ' + operation.verified_uptime : ''}</div>}
+                    </div>
+                    <span className={`text-xs rounded-full px-2 py-1 w-fit ${
+                      ['verified', 'succeeded'].includes(operation.status) ? 'bg-green-100 text-green-700' :
+                      ['failed', 'verification_timeout'].includes(operation.status) ? 'bg-red-100 text-red-700' :
+                      'bg-amber-100 text-amber-700'
+                    }`}>{operation.status.replaceAll('_', ' ')}</span>
+                  </div>
+                ))}
               </div>
             )}
           </div>
