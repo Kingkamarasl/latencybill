@@ -58,7 +58,7 @@ function registerPlatformAutomationRoutes(router, { pool, auditService, guards }
           COUNT(*) FILTER (WHERE status = 'queued')::int AS queued,
           COUNT(*) FILTER (WHERE status = 'running')::int AS running,
           COUNT(*) FILTER (WHERE status = 'dead')::int AS dead,
-          MIN(available_at) FILTER (WHERE status = 'queued') AS oldest_queued_at
+          MIN(created_at) FILTER (WHERE status = 'queued') AS oldest_queued_at
         FROM automation_jobs
       `)
     ]);
