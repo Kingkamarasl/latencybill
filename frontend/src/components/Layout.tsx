@@ -45,6 +45,7 @@ const GROUPED_NAV = [
     label: 'Network',
     items: [
       { name: 'Devices', href: '/devices', icon: Wifi },
+      { name: 'Maintenance', href: '/network/maintenance', icon: Router },
       { name: 'Sessions', href: '/sessions', icon: Activity },
       { name: 'Bandwidth', href: '/bandwidth', icon: Activity },
       { name: 'Alerts', href: '/alerts', icon: Bell },
