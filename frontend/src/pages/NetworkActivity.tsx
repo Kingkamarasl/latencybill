@@ -144,7 +144,7 @@ export default function NetworkActivity() {
       )}
 
       {status?.stats && (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
           <div className="rounded-xl border border-gray-200 bg-white p-4">
             <div className="text-xs text-gray-500">Datagrams received</div>
             <div className="mt-1 text-xl font-semibold text-gray-900">{status.stats.receivedDatagrams.toLocaleString()}</div>
@@ -160,6 +160,10 @@ export default function NetworkActivity() {
           <div className="rounded-xl border border-gray-200 bg-white p-4">
             <div className="text-xs text-gray-500">Malformed packets</div>
             <div className="mt-1 text-xl font-semibold text-gray-900">{status.stats.malformedDatagrams.toLocaleString()}</div>
+          </div>
+          <div className="rounded-xl border border-gray-200 bg-white p-4">
+            <div className="text-xs text-gray-500">Queue drops</div>
+            <div className="mt-1 text-xl font-semibold text-gray-900">{status.stats.queueDrops.toLocaleString()}</div>
           </div>
         </div>
       )}
