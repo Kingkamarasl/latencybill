@@ -19,3 +19,6 @@ CREATE TABLE IF NOT EXISTS tenant_portal_settings (
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CHECK (primary_color ~ '^#[0-9A-Fa-f]{6}$')
 );
+
+ALTER TABLE tenant_portal_settings
+  ADD COLUMN IF NOT EXISTS allowed_login_origins TEXT[] NOT NULL DEFAULT '{}';
