@@ -92,6 +92,7 @@ export default function DeviceDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
+  const [actionResult, setActionResult] = useState<{ action: string; data: Record<string, unknown> } | null>(null);
 
   // Manage tab state
   const [section, setSection] = useState<string>('interfaces');
@@ -162,9 +163,19 @@ export default function DeviceDetailPage() {
     }
   };
 
-  const handleAction = (action: string, params?: Record<string, unknown>, confirmMsg?: string) => {
+  const handleAction = async (action: string, params?: Record<string, unknown>, confirmMsg?: string) => {
     if (confirmMsg && !confirm(confirmMsg)) return;
-    act(() => runDeviceAction(id, action, params));
+    setBusy(true);
+    setActionResult(null);
+    try {
+      const res = await runDeviceAction(id, action, params);
+      setActionResult({ action, data: res.data });
+      await loadDetail();
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Action failed');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleKick = (mac: string) => {
@@ -320,6 +331,32 @@ export default function DeviceDetailPage() {
               }} className="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200 text-xs">PoE status</button>
             </div>
             <p className="text-xs text-gray-400">Firmware upgrade is irreversible on the router — a config snapshot is stored before it runs.</p>
+            {actionResult && (
+              <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs text-blue-900 space-y-2">
+                <div className="font-semibold">
+                  {actionResult.action === 'checkUpgrade' ? 'RouterOS update check result' :
+                    actionResult.action === 'installUpgrade' ? 'RouterOS upgrade request accepted' :
+                    actionResult.action === 'reboot' ? 'Router reboot request accepted' :
+                    `Action result: ${actionResult.action}`}
+                </div>
+                {actionResult.action === 'checkUpgrade' ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>Installed version: <strong>{String(actionResult.data.installedVersion || device.version || 'Not reported')}</strong></div>
+                    <div>Latest version: <strong>{String(actionResult.data.latestVersion || 'Not reported')}</strong></div>
+                    <div>Status: <strong>{String(actionResult.data.status || 'Unknown')}</strong></div>
+                    {actionResult.data.message && <div className="sm:col-span-2">{String(actionResult.data.message)}</div>}
+                  </div>
+                ) : (
+                  <>
+                    <p>{String(actionResult.data.note || (actionResult.data.ok ? 'Router action completed.' : 'Router action returned.'))}</p>
+                    {(actionResult.action === 'installUpgrade' || actionResult.action === 'reboot') && (
+                      <p className="font-medium">The API accepted the command; this does not yet confirm that the router has rebooted and recovered. Refresh the router health after it reconnects.</p>
+                    )}
+                  </>
+                )}
+                <button onClick={() => setActionResult(null)} className="text-blue-700 underline">Dismiss</button>
+              </div>
+            )}
           </div>
 
           <div className="bg-white rounded-xl shadow border border-gray-200 p-4 text-sm lg:col-span-2">
