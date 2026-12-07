@@ -380,6 +380,7 @@ async function run() {
       walletRenewals: await autoRenew(now),
       expiryWarnings: await sendExpiryWarnings(now),
       customersSuspended: await suspendExpired(now),
+      vouchersExpired: await expireVouchers(now),
       invoicesMarkedOverdue: await markOverdue(now)
     };
 
