@@ -1445,35 +1445,12 @@ function generateVoucherCode(len = 10) {
 }
 
 // Generate a batch of vouchers
-app.post('/api/vouchers/generate', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
-  const body = req.body || {};
-  const count = Number(body.count);
-  const maxUses = body.maxUses === undefined ? 1 : Number(body.maxUses);
-  const amountInput = body.amountPaid === undefined || body.amountPaid === null || body.amountPaid === ''
-    ? null : Number(body.amountPaid);
-  const expiresInDays = body.expiresInDays === undefined || body.expiresInDays === null || body.expiresInDays === ''
-    ? null : Number(body.expiresInDays);
-  const planId = typeof body.planId === 'string' ? body.planId.trim() : '';
-  const batchIdInput = typeof body.batchId === 'string' ? body.batchId.trim() : '';
-  const currencyInput = typeof body.currency === 'string' ? body.currency.trim().toUpperCase() : '';
+const { validateVoucherBatchInput } = require('./lib/voucher-management');
 
-  if (!Number.isInteger(count) || count < 1 || count > 1000) {
-    return res.status(400).json({ error: 'count must be a whole number between 1 and 1000' });
-  }
-  if (!planId) return res.status(400).json({ error: 'planId required' });
-  if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 1000) {
-    return res.status(400).json({ error: 'maxUses must be a whole number between 1 and 1000' });
-  }
-  if (amountInput !== null && (!Number.isFinite(amountInput) || amountInput < 0 || amountInput > 100000000)) {
-    return res.status(400).json({ error: 'amountPaid must be a valid non-negative amount' });
-  }
-  if (expiresInDays !== null && (!Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > 3650)) {
-    return res.status(400).json({ error: 'expiresInDays must be a whole number between 1 and 3650' });
-  }
-  if (currencyInput && !/^[A-Z]{3}$/.test(currencyInput)) {
-    return res.status(400).json({ error: 'currency must be a 3-letter ISO currency code' });
-  }
-  if (batchIdInput.length > 100) return res.status(400).json({ error: 'batchId must be 100 characters or fewer' });
+app.post('/api/vouchers/generate', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  const validation = validateVoucherBatchInput(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  const { count, maxUses, amountPaid, expiresInDays, planId, batchId, currency } = validation.value;
 
   const client = await pool.connect();
   try {
@@ -1485,9 +1462,9 @@ app.post('/api/vouchers/generate', authenticateToken, requireRole('admin', 'oper
       return res.status(404).json({ error: 'Plan not found' });
     }
     const plan = planResult.rows[0];
-    const finalBatchId = batchIdInput || `batch_${Date.now()}_${generateVoucherCode().slice(-6)}`;
-    const finalAmount = amountInput === null ? Number(plan.price) : amountInput;
-    const finalCurrency = currencyInput || String(plan.currency || 'USD').toUpperCase();
+    const finalBatchId = batchId || `batch_${Date.now()}_${generateVoucherCode().slice(-6)}`;
+    const finalAmount = amountPaid === null ? Number(plan.price) : amountPaid;
+    const finalCurrency = currency || String(plan.currency || 'USD').toUpperCase();
     const expiresAt = expiresInDays === null ? null : new Date(Date.now() + expiresInDays * 86400000);
     const vouchers = [];
 
