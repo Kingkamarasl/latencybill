@@ -2923,6 +2923,9 @@ app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('adm
     if (!sectionDef) return res.status(400).json({ error: `Unknown config section '${section}'` });
     if (!['add', 'set', 'remove'].includes(op)) return res.status(400).json({ error: 'Invalid configuration operation' });
     if (!attrs || typeof attrs !== 'object' || Array.isArray(attrs)) return res.status(400).json({ error: 'Configuration attributes must be an object' });
+    if (op === 'remove' && !sectionDef.removePath) return res.status(400).json({ error: 'remove is not allowed on this configuration section' });
+    if (op === 'add' && !sectionDef.addPath) return res.status(400).json({ error: 'add is not allowed on this configuration section' });
+    if (op === 'set' && !sectionDef.setPath) return res.status(400).json({ error: 'set is not allowed on this configuration section' });
     if (op === 'remove' && Object.keys(attrs).length) return res.status(400).json({ error: 'remove does not accept configuration attributes' });
 
     // Validate and persist only the same allowlisted scalar attributes the
