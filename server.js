@@ -2927,6 +2927,9 @@ app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('adm
     if (op === 'add' && !sectionDef.addPath) return res.status(400).json({ error: 'add is not allowed on this configuration section' });
     if (op === 'set' && !sectionDef.setPath) return res.status(400).json({ error: 'set is not allowed on this configuration section' });
     if (op === 'remove' && Object.keys(attrs).length) return res.status(400).json({ error: 'remove does not accept configuration attributes' });
+    if (autoRevertMinutes !== undefined && (!Number.isFinite(Number(autoRevertMinutes)) || Number(autoRevertMinutes) < 0 || Number(autoRevertMinutes) > 120)) {
+      return res.status(400).json({ error: 'autoRevertMinutes must be between 0 and 120' });
+    }
 
     // Validate and persist only the same allowlisted scalar attributes the
     // RouterOS service will send. No credentials/private keys enter the audit.
@@ -3032,19 +3035,41 @@ app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('adm
       revertJobId: revertJob ? revertJob.id : null,
       rollbackScheduleWarning
     };
+    let finalizeClient = null;
     try {
-      await pool.query(`
+      finalizeClient = await pool.connect();
+      await finalizeClient.query('BEGIN');
+      await finalizeClient.query(`
         UPDATE router_operations SET status = 'succeeded', completed_at = NOW(), result_summary = $1::jsonb,
           verification_message = $2
         WHERE id = $3 AND tenant_id = $4 AND status = 'requested'
       `, [JSON.stringify(summary), rollbackScheduleWarning, operationId, req.tenant.id]);
-      await pool.query(`
+      await finalizeClient.query(`
         INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
         VALUES ($1, $2, 'succeeded', $3::jsonb)
       `, [operationId, req.tenant.id, JSON.stringify(summary)]);
+      await finalizeClient.query('COMMIT');
     } catch (auditErr) {
+      if (finalizeClient) { try { await finalizeClient.query('ROLLBACK'); } catch (_) {} }
       console.error('Configuration mutation succeeded but audit finalization failed:', auditErr);
       rollbackScheduleWarning = rollbackScheduleWarning || 'Configuration changed, but the final audit status could not be saved. Refresh operation history before retrying.';
+      // Retry the status write independently. Never return an apparent router
+      // mutation failure after the RouterOS command has already succeeded.
+      try {
+        await pool.query(`
+          UPDATE router_operations SET status = 'succeeded', completed_at = NOW(),
+            result_summary = $1::jsonb, verification_message = $2
+          WHERE id = $3 AND tenant_id = $4 AND status = 'requested'
+        `, [JSON.stringify({ ...summary, auditWarning: rollbackScheduleWarning }), rollbackScheduleWarning, operationId, req.tenant.id]);
+        await pool.query(`
+          INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+          VALUES ($1, $2, 'succeeded', $3::jsonb)
+        `, [operationId, req.tenant.id, JSON.stringify({ ...summary, auditWarning: rollbackScheduleWarning })]);
+      } catch (fallbackErr) {
+        console.error('Configuration operation fallback audit failed:', fallbackErr);
+      }
+    } finally {
+      if (finalizeClient) finalizeClient.release();
     }
 
     res.json({ ...result, revertJob, operationId, ...(rollbackScheduleWarning ? { operationWarning: rollbackScheduleWarning } : {}) });
