@@ -23,27 +23,27 @@ const guards = makePlatformGuards({ authService, rbac });
 const router = express.Router();
 registerPlatformAutomationRoutes(router, { pool, auditService: null, guards });
 
-function makeRes() {
+function makeRes(done) {
   return {
     statusCode: 200, body: null,
     status(code) { this.statusCode = code; return this; },
-    json(body) { this.body = body; return this; }
+    json(body) { this.body = body; if (done) done(); return this; }
   };
 }
 async function call(method, path, req = {}) {
   const layer = router.stack.find((item) => item.route && item.route.path === path && item.route.methods[method.toLowerCase()]);
   assert.ok(layer, `route exists: ${method} ${path}`);
-  const res = makeRes();
   const stack = layer.route.stack;
   let index = 0;
-  await new Promise((resolve, reject) => {
+  const res = await new Promise((resolve, reject) => {
+    const response = makeRes(() => resolve(response));
     const next = (err) => {
       if (err) return reject(err);
       const handler = stack[index++];
       if (!handler) return resolve();
       try {
-        const value = handler.handle({ method, params: req.params || {}, query: req.query || {}, headers: {}, ...req }, res, next);
-        if (value && typeof value.then === 'function') value.then(() => { if (res.body !== null) resolve(); }).catch(reject);
+        const value = handler.handle({ method, params: req.params || {}, query: req.query || {}, headers: {}, ...req }, response, next);
+        if (value && typeof value.then === 'function') value.catch(reject);
       } catch (err) { reject(err); }
     };
     next();
