@@ -18,7 +18,8 @@ import {
   Ticket as TicketIcon,
   Bell,
   Search,
-  ChevronDown,\n  Globe,
+  ChevronDown,
+  Globe,
 } from 'lucide-react';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { clearAuth, getAuth, getFeatureFlags } from '@/lib/api';
