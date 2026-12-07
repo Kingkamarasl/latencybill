@@ -1,6 +1,6 @@
 import axios, { AxiosError } from 'axios';
 import {
-  type User, type Customer, type Plan, type Device, type Session,
+  type User, type Customer, type Plan, type NetworkPolicy, type Device, type Session,
   type Invoice, type Payment, type Voucher, type Reseller, type Stats,
   type SupportTicket, type NetworkAlert, type BandwidthSnapshot,
   type DeviceHealth, type WireguardOnboarding,
@@ -69,6 +69,18 @@ export const authMe = () => api.get<{ user: User }>('/api/auth/me');
 export const listCustomers = (params?: { active?: string }) =>
   api.get<Customer[]>('/api/customers', { params });
 export const getCustomer = (id: string) => api.get<Customer>(`/api/customers/${id}`);
+export const listNetworkPolicies = () => api.get<NetworkPolicy[]>('/api/network-policies');
+export const createNetworkPolicy = (data: { name: string; description: string; blockedDomains: string[] }) =>
+  api.post<NetworkPolicy>('/api/network-policies', data);
+export const updateNetworkPolicy = (id: string, data: { name: string; description: string; blockedDomains: string[] }) =>
+  api.put<NetworkPolicy>(`/api/network-policies/${id}`, data);
+export const deleteNetworkPolicy = (id: string) => api.delete(`/api/network-policies/${id}`);
+export const getNetworkPolicyRouterScript = () =>
+  api.get<string>('/api/network-policies/router-script', { responseType: 'text' });
+export const assignCustomerNetworkPolicy = (customerId: string, policyId: string | null) =>
+  api.post<{ success: boolean; policy: NetworkPolicy | null; sessionsAttempted: number; sessionsDisconnected: number; sessionsFailed: number; message: string }>(
+    `/api/customers/${customerId}/network-policy`, { policyId }
+  );
 export const createCustomer = (data: any) => api.post<Customer>('/api/customers', data);
 export const updateCustomer = (id: string, data: any) =>
   api.patch<Customer>(`/api/customers/${id}`, data);
