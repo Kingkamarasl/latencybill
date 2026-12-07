@@ -1503,7 +1503,7 @@ app.post('/api/vouchers/generate', authenticateToken, requireRole('admin', 'oper
 // List vouchers
 app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
   try {
-    const { status, batchId, planId } = req.query;
+    const { status, batchId, planId, search, dateFrom, dateTo } = req.query;
     let query = `
       SELECT v.*, p.name AS plan_name, p.speed_download_kbps, p.speed_upload_kbps,
              c.username AS redeemed_by_username
@@ -1516,7 +1516,13 @@ app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
     const conditions = [];
     if (status) { conditions.push(`v.status = $${params.length + 1}`); params.push(status); }
     if (batchId) { conditions.push(`v.batch_id = $${params.length + 1}`); params.push(batchId); }
-    if (planId) { conditions.push(`v.plan_id = $${params.length + 1}`); params.push(planId); }
+    if (planId) { conditions.push(`v.plan_id = ${params.length + 1}`); params.push(planId); }
+    if (search) {
+      conditions.push(`(v.code ILIKE ${params.length + 1} OR COALESCE(v.batch_id, '') ILIKE ${params.length + 1} OR COALESCE(c.username, '') ILIKE ${params.length + 1})`);
+      params.push(`%${String(search).trim().slice(0, 100)}%`);
+    }
+    if (dateFrom && /^\\d{4}-\\d{2}-\\d{2}$/.test(String(dateFrom))) { conditions.push(`v.created_at >= ${params.length + 1}::date`); params.push(dateFrom); }
+    if (dateTo && /^\\d{4}-\\d{2}-\\d{2}$/.test(String(dateTo))) { conditions.push(`v.created_at < (${params.length + 1}::date + INTERVAL '1 day')`); params.push(dateTo); }
     if (conditions.length > 0) query += ' AND ' + conditions.join(' AND ');
     query += ' ORDER BY v.created_at DESC';
     const result = await pool.query(query, params);
