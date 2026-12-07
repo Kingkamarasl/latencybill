@@ -2767,7 +2767,8 @@ app.get('/api/devices/maintenance/inventory', authenticateToken, requireStaff, n
     const [countResult, deviceResult] = await Promise.all([
       pool.query('SELECT COUNT(*)::int AS total FROM mikrotik_devices WHERE tenant_id = $1', [req.tenant.id]),
       pool.query(`
-        SELECT id, name, ip_address, model, wg_enabled, wg_tunnel_ip
+        SELECT id, name, ip_address, model, wg_enabled, wg_tunnel_ip,
+          api_enabled, api_port, api_username, api_password
         FROM mikrotik_devices
         WHERE tenant_id = $1
         ORDER BY name ASC
