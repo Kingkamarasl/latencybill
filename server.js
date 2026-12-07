@@ -1623,7 +1623,7 @@ app.get('/api/portal/:subdomain/config', async (req, res) => {
     const result = await pool.query(`
       SELECT t.name AS tenant_name, t.subdomain, t.brand_name, t.brand_logo_url,
              t.brand_primary_color, t.contact_email, t.contact_phone,
-             COALESCE(s.enabled, TRUE) AS enabled,
+             COALESCE(s.enabled, FALSE) AS enabled,
              COALESCE(s.portal_title, NULLIF(t.brand_name, ''), t.name, 'Wi-Fi access') AS portal_title,
              COALESCE(s.welcome_message, 'Sign in to connect to the internet.') AS welcome_message,
              COALESCE(s.logo_url, t.brand_logo_url) AS logo_url,
@@ -1665,7 +1665,7 @@ app.get('/api/portal/settings', authenticateToken, requireStaff, async (req, res
     const result = await pool.query(`
       SELECT t.name AS tenant_name, t.subdomain, t.brand_name, t.brand_logo_url,
              t.brand_primary_color, t.contact_email, t.contact_phone,
-             COALESCE(s.enabled, TRUE) AS enabled,
+             COALESCE(s.enabled, FALSE) AS enabled,
              COALESCE(s.portal_title, NULLIF(t.brand_name, ''), t.name, 'Wi-Fi access') AS portal_title,
              COALESCE(s.welcome_message, 'Sign in to connect to the internet.') AS welcome_message,
              COALESCE(s.logo_url, t.brand_logo_url) AS logo_url,
@@ -1686,7 +1686,7 @@ app.get('/api/portal/settings', authenticateToken, requireStaff, async (req, res
       primaryColor: /^#[0-9A-Fa-f]{6}$/.test(row.primary_color || '') ? row.primary_color : '#2563EB',
       termsText: row.terms_text || '', supportContact: row.support_contact || '',
       allowedLoginOrigins: row.allowed_login_origins || [],
-      portalUrl: `${String(process.env.BASE_URL || '').replace(/\/$/, '')}/portal/${row.subdomain}`
+      portalUrl: row.subdomain ? `${String(process.env.BASE_URL || '').replace(/\/$/, '')}/portal/${row.subdomain}` : null
     });
   } catch (err) {
     console.error('Load captive portal settings failed:', err);
