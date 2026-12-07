@@ -1,7 +1,7 @@
 import axios, { AxiosError } from 'axios';
 import {
   type User, type Customer, type Plan, type Device, type Session,
-  type Invoice, type Payment, type Voucher, type Reseller, type Stats,
+  type Invoice, type Payment, type Voucher, type CaptivePortalSettings, type PublicCaptivePortalConfig, type Reseller, type Stats,
   type SupportTicket, type NetworkAlert, type BandwidthSnapshot,
   type DeviceHealth, type WireguardOnboarding,
   type RouterEnrollment, type AdoptionChecklist, type CreateEnrollmentResponse,
@@ -182,6 +182,13 @@ export const listVouchers = (params?: { status?: string; batchId?: string; planI
 export const generateVouchers = (data: any) => api.post('/api/vouchers/generate', data);
 export const redeemVoucher = (code: string) =>
   api.post('/api/vouchers/redeem', { code });
+
+// Captive portal
+export const getCaptivePortalSettings = () => api.get<CaptivePortalSettings>('/api/portal/settings');
+export const updateCaptivePortalSettings = (data: CaptivePortalSettings) =>
+  api.put<CaptivePortalSettings>('/api/portal/settings', data);
+export const getPublicCaptivePortalConfig = (subdomain: string) =>
+  api.get<PublicCaptivePortalConfig>(`/api/portal/${encodeURIComponent(subdomain)}/config`);
 
 // Customer portal
 export const customerMe = () => api.get<Customer>('/api/customer/me');

@@ -23,6 +23,8 @@ const Sessions = lazy(() => import('@/pages/Sessions'));
 const Invoices = lazy(() => import('@/pages/Invoices'));
 const Payments = lazy(() => import('@/pages/Payments'));
 const Vouchers = lazy(() => import('@/pages/Vouchers'));
+const CaptivePortal = lazy(() => import('@/pages/CaptivePortal'));
+const PublicCaptivePortal = lazy(() => import('@/pages/PublicCaptivePortal'));
 const Bandwidth = lazy(() => import('@/pages/Bandwidth'));
 const Support = lazy(() => import('@/pages/Support'));
 const Alerts = lazy(() => import('@/pages/Alerts'));
@@ -43,6 +45,7 @@ export default function App() {
         <Route path="/forgot-password" element={<ForgotPassword />} />
         <Route path="/reset-password" element={<ResetPassword />} />
         <Route path="/accept-invite" element={<AcceptInvite />} />
+        <Route path="/portal/:subdomain" element={<PublicCaptivePortal />} />
 
         {/* Protected routes */}
         {auth && (
@@ -59,6 +62,7 @@ export default function App() {
             <Route path="invoices" element={<Invoices />} />
             <Route path="payments" element={<Payments />} />
             <Route path="vouchers" element={<Vouchers />} />
+            <Route path="network/captive-portal" element={<CaptivePortal />} />
             <Route path="support" element={<Support />} />
             <Route path="alerts" element={<Alerts />} />
             <Route path="reports" element={<Reports />} />
