@@ -1,0 +1,50 @@
+# Captive portal
+
+## What this stage adds
+
+- Tenant-specific captive portal branding and copy.
+- Public portal configuration endpoint: `GET /api/portal/:subdomain/config`.
+- Tenant-scoped settings API: `GET /api/portal/settings` and `PUT /api/portal/settings`.
+- A public hosted login page at `/portal/:subdomain`.
+- HTTPS-only logo/background asset URLs, validated primary color and bounded text fields.
+- Portal settings changes are written to the existing audit log.
+
+## RouterOS integration model
+
+The hosted page is an external presentation layer. It reads RouterOS Hotspot query parameters and submits the username/password form directly to the RouterOS `link-login-only` URL. LatencyBill does not receive or store those submitted credentials; RouterOS continues to authenticate users through the existing RADIUS service.
+
+The hotspot's local `login.html` must redirect to the hosted URL and pass through `link-login-only`, `link-orig`, `username`, and `error`. Example redirect template (replace the host and tenant subdomain):
+
+```html
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Connecting…</title></head>
+<body>
+<p>Opening the Wi-Fi sign-in page…</p>
+<script>
+  const params = new URLSearchParams({
+    'link-login-only': '$(link-login-only)',
+    'link-orig': '$(link-orig)',
+    'username': '$(username)',
+    'error': '$(error)',
+    'chap-id': '$(chap-id)',
+    'chap-challenge': '$(chap-challenge)'
+  });
+  window.location.replace(
+    'https://YOUR-LATENCYBILL-HOST/portal/YOUR-TENANT-SUBDOMAIN?' + params.toString()
+  );
+</script>
+</body>
+</html>
+```
+
+Configure a valid HTTPS certificate for the Hotspot router and use the RouterOS HTTPS login method. The current hosted page intentionally does not calculate an HTTP-CHAP response; if RouterOS sends a CHAP challenge, the page asks the operator to configure HTTPS/PAP-compatible login rather than submitting an incorrect password response. Do not use an unencrypted public Wi-Fi login.
+
+## Current limitations
+
+- The page supports existing RADIUS username/password authentication.
+- Voucher-code-only authentication is not enabled by this stage. It requires a separate, atomic voucher-to-RADIUS account/session design and must not be simulated by treating a voucher code as a password.
+- The portal does not inspect user browsing content or bypass HTTPS.
+- A public portal URL is available only when the tenant has a valid subdomain and the portal is enabled.
+
+Migration `015_captive_portal_settings.sql` adds only the tenant portal settings table. It does not modify customer credentials, voucher redemption or RADIUS authentication records.
