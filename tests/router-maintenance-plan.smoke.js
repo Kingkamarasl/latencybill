@@ -32,6 +32,10 @@ assert.match(validateMaintenancePlan({ ...base, tasks: [
   { deviceId: routerA, taskType: 'reboot' },
   { deviceId: routerA, taskType: 'reboot' }
 ] }, now).error, /Duplicate task/);
+assert.match(validateMaintenancePlan({ ...base, tasks: [
+  { deviceId: routerA, taskType: 'config_backup' },
+  { deviceId: routerA, taskType: 'reboot' }
+] }, now).error, /Only one task per router/);
 
 const multiple = validateMaintenancePlan({
   ...base,

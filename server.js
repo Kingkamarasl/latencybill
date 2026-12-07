@@ -3045,10 +3045,13 @@ app.get('/api/devices/maintenance/windows', authenticateToken, requireStaff, nas
   try {
     const result = await pool.query(`
       SELECT w.id, w.title, w.notes, w.starts_at, w.ends_at, w.timezone, w.status,
+        w.approval_status, w.approved_by, w.approved_at,
         w.created_at, w.updated_at,
         COALESCE(json_agg(json_build_object(
           'id', t.id, 'deviceId', t.device_id, 'deviceName', d.name,
-          'ipAddress', d.ip_address, 'taskType', t.task_type
+          'ipAddress', d.ip_address, 'taskType', t.task_type,
+          'executionStatus', t.execution_status, 'executionError', t.execution_error,
+          'operationId', t.operation_id
         ) ORDER BY d.name, t.task_type) FILTER (WHERE t.id IS NOT NULL), '[]'::json) AS tasks
       FROM router_maintenance_windows w
       LEFT JOIN router_maintenance_tasks t ON t.window_id = w.id AND t.tenant_id = w.tenant_id
@@ -3124,19 +3127,96 @@ app.post('/api/devices/maintenance/windows', authenticateToken, requireRole('adm
   }
 });
 
-app.post('/api/devices/maintenance/windows/:id/cancel', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+// Approval is a separate, administrator-only decision. Approval records intent;
+// it does not dispatch or enqueue router commands. The execution worker is a
+// separate, explicitly gated rollout stage.
+app.post('/api/devices/maintenance/windows/:id/approve', authenticateToken, requireRole('admin'), nasFlag, async (req, res) => {
+  const client = await pool.connect();
   try {
-    const result = await pool.query(`
+    await client.query('BEGIN');
+    const windowResult = await client.query(`
+      SELECT id, starts_at, ends_at, status, approval_status, approved_by, approved_at
+      FROM router_maintenance_windows
+      WHERE id = $1 AND tenant_id = $2
+      FOR UPDATE
+    `, [req.params.id, req.tenant.id]);
+    const window = windowResult.rows[0];
+    if (!window || window.status !== 'planned') {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Planned maintenance window not found' });
+    }
+    if (window.approval_status === 'approved') {
+      await client.query('COMMIT');
+      return res.json({ id: window.id, approval_status: 'approved', approved_by: window.approved_by,
+        approved_at: window.approved_at, alreadyApproved: true,
+        message: 'Already approved. No router commands have been dispatched.' });
+    }
+    if (new Date(window.starts_at) <= new Date() || new Date(window.ends_at) <= new Date()) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Expired maintenance windows cannot be approved' });
+    }
+    const taskCheck = await client.query(
+      'SELECT COUNT(*)::int AS total FROM router_maintenance_tasks WHERE window_id = $1 AND tenant_id = $2',
+      [window.id, req.tenant.id]
+    );
+    if (!taskCheck.rows[0] || taskCheck.rows[0].total < 1) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'A maintenance window must contain at least one router task' });
+    }
+    const approved = await client.query(`
+      UPDATE router_maintenance_windows
+      SET approval_status = 'approved', approved_by = $3, approved_at = NOW(), updated_at = NOW()
+      WHERE id = $1 AND tenant_id = $2 AND status = 'planned' AND approval_status = 'pending'
+      RETURNING id, approval_status, approved_by, approved_at
+    `, [window.id, req.tenant.id, req.user.id]);
+    await client.query('COMMIT');
+    return res.json({ ...approved.rows[0], message: 'Approval recorded. Scheduling and router execution are not enabled yet.' });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Approve maintenance window failed:', err);
+    return res.status(500).json({ error: 'Failed to approve maintenance window' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/devices/maintenance/windows/:id/cancel', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const selected = await client.query(`
+      SELECT id, status FROM router_maintenance_windows
+      WHERE id = $1 AND tenant_id = $2
+      FOR UPDATE
+    `, [req.params.id, req.tenant.id]);
+    if (!selected.rows.length || selected.rows[0].status !== 'planned') {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Planned maintenance window not found' });
+    }
+    const active = await client.query(`
+      SELECT COUNT(*)::int AS total
+      FROM router_maintenance_tasks
+      WHERE window_id = $1 AND tenant_id = $2
+        AND execution_status IN ('running', 'awaiting_verification')
+    `, [req.params.id, req.tenant.id]);
+    if (active.rows[0].total > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'This window has a task in progress or awaiting recovery verification and can no longer be cancelled safely.' });
+    }
+    const result = await client.query(`
       UPDATE router_maintenance_windows
       SET status = 'cancelled', updated_at = NOW()
       WHERE id = $1 AND tenant_id = $2 AND status = 'planned'
       RETURNING id, status, updated_at
     `, [req.params.id, req.tenant.id]);
-    if (!result.rows.length) return res.status(404).json({ error: 'Planned maintenance window not found' });
-    res.json(result.rows[0]);
+    await client.query('COMMIT');
+    return res.json(result.rows[0]);
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
     console.error('Cancel maintenance window failed:', err);
-    res.status(500).json({ error: 'Failed to cancel maintenance window' });
+    return res.status(500).json({ error: 'Failed to cancel maintenance window' });
+  } finally {
+    client.release();
   }
 });
 

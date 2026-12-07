@@ -105,6 +105,10 @@ export const createRouterMaintenanceWindow = (data: {
 }) => api.post<RouterMaintenanceWindow>('/api/devices/maintenance/windows', data);
 export const cancelRouterMaintenanceWindow = (id: string) =>
   api.post<{ id: string; status: string; updated_at: string }>(`/api/devices/maintenance/windows/${id}/cancel`, {});
+export const approveRouterMaintenanceWindow = (id: string) =>
+  api.post<{ id: string; approval_status: 'approved'; approved_by: string; approved_at: string; message: string }>(
+    `/api/devices/maintenance/windows/${id}/approve`, {}
+  );
 export const createDevice = (data: any) => api.post<Device>('/api/devices', data);
 export const updateDevice = (id: string, data: any) => api.patch<Device>(`/api/devices/${id}`, data);
 export const getDeviceHealth = (id: string) => api.get<DeviceHealth>(`/api/devices/${id}/health`);
