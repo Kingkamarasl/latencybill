@@ -28,6 +28,49 @@ const SECTIONS: Record<string, {
   capsmanConfigs: { label: 'CAPsMAN Configs', columns: ['.id', 'name', 'ssid', 'channel', 'country'], setKeys: ['ssid', 'channel', 'country', 'tx-power', 'comment'] },
 };
 
+type RecoveryVerification = {
+  status: 'checking' | 'online' | 'not_verified';
+  attempts: number;
+  version: string | null;
+  uptime: string | null;
+  message: string;
+};
+
+async function verifyRouterRecovery(deviceId: string): Promise<RecoveryVerification> {
+  const maxAttempts = 18;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await new Promise(resolve => window.setTimeout(resolve, 8000));
+    try {
+      const response = await runDeviceAction(deviceId, 'systemHealth');
+      const data = response.data as Record<string, unknown>;
+      const resource = data.resource && typeof data.resource === 'object'
+        ? data.resource as Record<string, unknown> : {};
+      const identity = data.identity && typeof data.identity === 'object'
+        ? data.identity as Record<string, unknown> : {};
+      const clock = data.clock && typeof data.clock === 'object'
+        ? data.clock as Record<string, unknown> : {};
+      if (Object.keys(resource).length || Object.keys(identity).length || Object.keys(clock).length) {
+        return {
+          status: 'online',
+          attempts: attempt,
+          version: resource.version ? String(resource.version) : null,
+          uptime: resource.uptime ? String(resource.uptime) : null,
+          message: 'RouterOS API reconnected and returned live system data.'
+        };
+      }
+    } catch {
+      // Expected while the router is rebooting or the API is not yet ready.
+    }
+  }
+  return {
+    status: 'not_verified',
+    attempts: maxAttempts,
+    version: null,
+    uptime: null,
+    message: 'The router did not return live system data within the verification window. The command may have been accepted, but recovery is not confirmed.'
+  };
+}
+
 type Tab = 'overview' | 'discovered' | 'manage' | 'backups' | 'terminal';
 
 function RecordTable({ records, columns, empty }: { records: RouterRecord[]; columns?: string[]; empty?: string }) {
@@ -92,7 +135,7 @@ export default function DeviceDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
-  const [actionResult, setActionResult] = useState<{ action: string; data: Record<string, unknown> } | null>(null);
+  const [actionResult, setActionResult] = useState<{ action: string; data: Record<string, unknown>; verification?: RecoveryVerification } | null>(null);
 
   // Manage tab state
   const [section, setSection] = useState<string>('interfaces');
@@ -169,8 +212,22 @@ export default function DeviceDetailPage() {
     setActionResult(null);
     try {
       const res = await runDeviceAction(id, action, params);
-      setActionResult({ action, data: res.data });
-      await loadDetail();
+      if (action === 'reboot' || action === 'installUpgrade') {
+        setActionResult({
+          action,
+          data: res.data,
+          verification: {
+            status: 'checking', attempts: 0, version: null, uptime: null,
+            message: 'Command accepted. Waiting for the router to reconnect…'
+          }
+        });
+        const verification = await verifyRouterRecovery(id);
+        setActionResult({ action, data: res.data, verification });
+        if (verification.status === 'online') await loadDetail();
+      } else {
+        setActionResult({ action, data: res.data });
+        await loadDetail();
+      }
     } catch (err: any) {
       alert(err.response?.data?.error || 'Action failed');
     } finally {
@@ -344,8 +401,8 @@ export default function DeviceDetailPage() {
                 <div className="font-semibold">
                   {actionResult.action === 'checkUpgrade' ? 'RouterOS update check result' :
                     actionResult.action === 'systemHealth' ? 'Live RouterOS system health' :
-                    actionResult.action === 'installUpgrade' ? 'RouterOS upgrade request accepted' :
-                    actionResult.action === 'reboot' ? 'Router reboot request accepted' :
+                    actionResult.action === 'installUpgrade' ? 'RouterOS upgrade operation' :
+                    actionResult.action === 'reboot' ? 'Router reboot operation' :
                     `Action result: ${actionResult.action}`}
                 </div>
                 {actionResult.action === 'systemHealth' ? (
@@ -372,8 +429,27 @@ export default function DeviceDetailPage() {
                 ) : (
                   <>
                     <p>{String(actionResult.data.note || (actionResult.data.ok ? 'Router action completed.' : 'Router action returned.'))}</p>
-                    {(actionResult.action === 'installUpgrade' || actionResult.action === 'reboot') && (
-                      <p className="font-medium">The API accepted the command; this does not yet confirm that the router has rebooted and recovered. Refresh the router health after it reconnects.</p>
+                    {(actionResult.action === 'installUpgrade' || actionResult.action === 'reboot') && !actionResult.verification && (
+                      <p className="font-medium">The API accepted the command; router recovery has not been checked.</p>
+                    )}
+                    {actionResult.verification && (
+                      <div className="rounded border border-blue-200 bg-white p-2 space-y-1">
+                        <div className="font-semibold">
+                          {actionResult.verification.status === 'checking' ? 'Checking router recovery…' :
+                            actionResult.verification.status === 'online' ? 'Router is back online' :
+                            'Router recovery not verified'}
+                        </div>
+                        <p>{actionResult.verification.message}</p>
+                        {actionResult.verification.status !== 'checking' && (
+                          <p>Checks: {actionResult.verification.attempts}
+                            {actionResult.verification.version ? ' · RouterOS ' + actionResult.verification.version : ''}
+                            {actionResult.verification.uptime ? ' · Uptime ' + actionResult.verification.uptime : ''}
+                          </p>
+                        )}
+                        {actionResult.verification.status === 'not_verified' && (
+                          <p className="font-medium">Use Live system health to check again once the router is reachable. Do not repeat the reboot or upgrade command just because verification timed out.</p>
+                        )}
+                      </div>
                     )}
                   </>
                 )}
