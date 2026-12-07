@@ -34,6 +34,7 @@ const { generateSetupScript } = require('./lib/setup-script-generator');
 const wireguardService = require('./lib/wireguard-service');
 const { encryptSecret, decryptSecret } = require('./lib/crypto-service');
 const { StripeGateway, MockGateway } = require('./lib/payment-gateway');
+const { PlatformPaymentIntegrations } = require('./lib/platform-payment-integrations');
 const NotificationService = require('./lib/notification-service');
 const { auditMiddleware, AuditLogger } = require('./lib/audit-logger');
 const { AuthServiceV2, cfg: authV2Cfg, clientIp: authClientIp } = require('./lib/auth-v2');
@@ -95,25 +96,12 @@ if (process.env.NODE_ENV === 'production') {
 }
 
 // ---------------------------------------------------------------------------
-// Payment Gateway
+// Payment Gateway configuration
 // ---------------------------------------------------------------------------
-let paymentGateway;
-const PAYMENT_PROVIDER = process.env.PAYMENT_PROVIDER || 'mock'; // mock | stripe
+const PAYMENT_PROVIDER = process.env.PAYMENT_PROVIDER || 'mock'; // legacy fallback only
 const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
 const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET;
 const PAYMENT_CURRENCY = process.env.PAYMENT_CURRENCY || 'USD';
-
-if (PAYMENT_PROVIDER === 'stripe') {
-  if (!STRIPE_SECRET_KEY || !STRIPE_WEBHOOK_SECRET) {
-    console.error('❌ STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET required for Stripe provider');
-    process.exit(1);
-  }
-  paymentGateway = new StripeGateway({ secretKey: STRIPE_SECRET_KEY, webhookSecret: STRIPE_WEBHOOK_SECRET, currency: PAYMENT_CURRENCY });
-  console.log('💳 Payment gateway: Stripe');
-} else {
-  paymentGateway = new MockGateway({ currency: PAYMENT_CURRENCY });
-  console.log('💳 Payment gateway: Mock (dev mode)');
-}
 
 // ---------------------------------------------------------------------------
 // Database pool
@@ -121,6 +109,49 @@ if (PAYMENT_PROVIDER === 'stripe') {
 const pool = new Pool({
   connectionString: DATABASE_URL,
 });
+
+// Payment provider credentials are centrally managed in Platform Admin.
+// Environment variables remain a backward-compatible fallback only.
+const platformPaymentIntegrations = new PlatformPaymentIntegrations(pool);
+let paymentGatewayCache = null;
+
+async function resolvePaymentGateway() {
+  const central = await platformPaymentIntegrations.runtimeConfig('stripe');
+  if (central) {
+    const cacheKey = `central-stripe:${central.updatedAt}`;
+    if (paymentGatewayCache && paymentGatewayCache.key === cacheKey) return paymentGatewayCache.gateway;
+    const gateway = new StripeGateway({
+      secretKey: central.secretKey,
+      webhookSecret: central.webhookSecret,
+      currency: central.currency
+    });
+    if (!gateway.stripe) throw new Error('Stripe SDK is not installed on this server');
+    paymentGatewayCache = { key: cacheKey, gateway };
+    return gateway;
+  }
+
+  if (PAYMENT_PROVIDER === 'stripe') {
+    if (!STRIPE_SECRET_KEY || !STRIPE_WEBHOOK_SECRET) {
+      throw new Error('No enabled Platform Admin Stripe integration or complete legacy Stripe credentials');
+    }
+    const cacheKey = `legacy-stripe:${PAYMENT_CURRENCY}`;
+    if (paymentGatewayCache && paymentGatewayCache.key === cacheKey) return paymentGatewayCache.gateway;
+    const gateway = new StripeGateway({
+      secretKey: STRIPE_SECRET_KEY,
+      webhookSecret: STRIPE_WEBHOOK_SECRET,
+      currency: PAYMENT_CURRENCY
+    });
+    if (!gateway.stripe) throw new Error('Stripe SDK is not installed on this server');
+    paymentGatewayCache = { key: cacheKey, gateway };
+    return gateway;
+  }
+
+  const cacheKey = `mock:${PAYMENT_CURRENCY}`;
+  if (paymentGatewayCache && paymentGatewayCache.key === cacheKey) return paymentGatewayCache.gateway;
+  const gateway = new MockGateway({ currency: PAYMENT_CURRENCY });
+  paymentGatewayCache = { key: cacheKey, gateway };
+  return gateway;
+}
 
 // ---------------------------------------------------------------------------
 // Express app
@@ -1087,15 +1118,16 @@ app.post('/api/payments/create', authenticateToken, requireRole('admin', 'operat
     }
 
     const invoiceCurrency = String(invoice.currency || PAYMENT_CURRENCY).toUpperCase();
-    if (invoiceCurrency !== String(paymentGateway.currency || PAYMENT_CURRENCY).toUpperCase()) {
+    const activeGateway = await resolvePaymentGateway();
+    if (invoiceCurrency !== String(activeGateway.currency || PAYMENT_CURRENCY).toUpperCase()) {
       return res.status(409).json({ error: 'The active payment gateway is not configured for this invoice currency' });
     }
 
     // Stable key for the invoice balance: concurrent/retried requests resolve
     // to the same provider checkout rather than creating multiple charges.
-    const amountUnits = paymentGateway.toSmallestUnit(outstanding, invoiceCurrency);
+    const amountUnits = activeGateway.toSmallestUnit(outstanding, invoiceCurrency);
     const idempotencyKey = `inv_${invoiceId}_${invoiceCurrency}_${amountUnits}`;
-    const payment = await paymentGateway.createPayment({
+    const payment = await activeGateway.createPayment({
       amount: outstanding,
       customerId: invoice.customer_id,
       invoiceId,
@@ -1336,17 +1368,18 @@ async function completeWebhookPayment({ provider, invoiceId, customerId, amount,
   }
 }
 
-if (PAYMENT_PROVIDER === 'stripe') {
-  app.post('/api/webhooks/stripe', async (req, res) => {
+app.post('/api/webhooks/stripe', async (req, res) => {
     let eventId = null;
     try {
+      const activeGateway = await resolvePaymentGateway();
+      if (!(activeGateway instanceof StripeGateway)) return res.status(503).json({ error: 'Stripe payments are not enabled' });
       const signature = req.headers['stripe-signature'];
       if (!signature) return res.status(400).json({ error: 'Missing Stripe signature' });
       if (!req.rawBody) return res.status(400).json({ error: 'Missing raw request body' });
 
       let event;
       try {
-        event = paymentGateway.verifyWebhook({ rawBody: req.rawBody, signature });
+        event = activeGateway.verifyWebhook({ rawBody: req.rawBody, signature });
       } catch (err) {
         console.error('Webhook verification failed:', err.message);
         return res.status(400).json({ error: 'Invalid signature' });
@@ -1383,7 +1416,7 @@ if (PAYMENT_PROVIDER === 'stripe') {
           throw new Error('Completed checkout is missing required payment metadata');
         }
         const currency = String(session.currency || PAYMENT_CURRENCY).toUpperCase();
-        const amount = paymentGateway.fromSmallestUnit(session.amount_total, currency);
+        const amount = activeGateway.fromSmallestUnit(session.amount_total, currency);
         const result = await completeWebhookPayment({
           provider: 'stripe', invoiceId, customerId, amount, currency, intentId: session.id
         });
@@ -1409,14 +1442,15 @@ if (PAYMENT_PROVIDER === 'stripe') {
       res.status(500).json({ error: 'Webhook processing failed; provider may retry' });
     }
   });
-}
 
 // Mock webhook: development only. NEVER registered in production or when a
 // real payment provider is configured — it completes payments without proof.
-if (PAYMENT_PROVIDER === 'mock' && process.env.NODE_ENV !== 'production') {
+if (process.env.NODE_ENV !== 'production') {
   app.post('/api/webhooks/mock', async (req, res) => {
     let eventId = null;
     try {
+      const activeGateway = await resolvePaymentGateway();
+      if (!(activeGateway instanceof MockGateway)) return res.status(404).json({ error: 'Mock webhook is disabled' });
       const { type, data } = req.body || {};
       if (!data || !data.id) return res.status(400).json({ error: 'data.id required' });
       eventId = String(data.eventId || data.id);
