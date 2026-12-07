@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState } from 'react';
 import { Download, Plus, Save, ShieldCheck, Trash2, Users, Pencil, RotateCcw } from 'lucide-react';
 import {
   assignCustomerNetworkPolicy, createNetworkPolicy, deleteNetworkPolicy,
-  getNetworkPolicyRouterScript, listCustomers, listNetworkPolicies, updateNetworkPolicy
+  getNetworkPolicyRouterScript, listCustomers, listDevices, listNetworkPolicies, updateNetworkPolicy
 } from '@/lib/api';
-import type { Customer, NetworkPolicy } from '@/lib/types';
+import type { Customer, Device, NetworkPolicy } from '@/lib/types';
 
 const PRESETS: Record<string, { label: string; domains: string[] }> = {
   social: {
@@ -28,6 +28,8 @@ function parseDomains(value: string) {
 export default function NetworkPolicies() {
   const [policies, setPolicies] = useState<NetworkPolicy[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [deviceId, setDeviceId] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -42,9 +44,11 @@ export default function NetworkPolicies() {
     setLoading(true);
     setError('');
     try {
-      const [policyResult, customerResult] = await Promise.all([listNetworkPolicies(), listCustomers()]);
+      const [policyResult, customerResult, deviceResult] = await Promise.all([listNetworkPolicies(), listCustomers(), listDevices()]);
       setPolicies(policyResult.data);
       setCustomers(customerResult.data);
+      setDevices(deviceResult.data.filter((device) => device.is_active));
+      setDeviceId((current) => current || deviceResult.data.find((device) => device.is_active)?.id || '');
     } catch (err: any) {
       setError(err.response?.data?.error || 'Could not load network policies.');
     } finally {
@@ -135,9 +139,10 @@ export default function NetworkPolicies() {
   }
 
   async function downloadRouterScript() {
+    if (!deviceId) { setError('Select an active router first.'); return; }
     setError('');
     try {
-      const response = await getNetworkPolicyRouterScript();
+      const response = await getNetworkPolicyRouterScript(deviceId);
       const blob = new Blob([response.data], { type: 'text/plain;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
@@ -158,10 +163,17 @@ export default function NetworkPolicies() {
           <h1 className="text-2xl font-bold text-gray-900">Network policies</h1>
           <p className="text-sm text-gray-600">Create domain restrictions and assign them to individual subscribers through RADIUS.</p>
         </div>
-        <button onClick={() => void downloadRouterScript()} disabled={loading}
-          className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50">
-          <Download className="h-4 w-4" /> Generate RouterOS script
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <select value={deviceId} onChange={(event) => setDeviceId(event.target.value)} disabled={loading || !devices.length}
+            className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
+            <option value="">Select target router</option>
+            {devices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}
+          </select>
+          <button onClick={() => void downloadRouterScript()} disabled={loading || !deviceId}
+            className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50">
+            <Download className="h-4 w-4" /> Generate RouterOS script
+          </button>
+        </div>
       </div>
 
       {error && <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
