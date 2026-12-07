@@ -164,7 +164,7 @@ export default function RouterMaintenance() {
                   <tr key={item.deviceId} className="hover:bg-gray-50">
                     <td className="px-4 py-3">
                       <div className="font-medium text-gray-900">{item.name}</div>
-                      <div className="text-xs text-gray-500">{item.ipAddress}{item.model ? ` · ${item.model}` : ''}{item.wireguard ? ' · WireGuard' : ''}</div>
+                      <div className="text-xs text-gray-500">{item.ipAddress}{item.boardName || item.model ? ` · ${item.boardName || item.model}` : ''}{item.architecture ? ` · ${item.architecture}` : ''}{item.wireguard ? ' · WireGuard' : ''}</div>
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-gray-700">{item.installedVersion || '—'}</td>
                     <td className="px-4 py-3 font-mono text-xs text-gray-700">{item.latestVersion || '—'}</td>
