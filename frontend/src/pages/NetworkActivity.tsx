@@ -55,6 +55,7 @@ export default function NetworkActivity() {
         if (!active) return;
         setDevices(routerList.data);
         setCustomers(customerList.data);
+        setStatusError('');
       })
       .catch((err) => {
         if (active) setStatusError(err.response?.data?.error || 'Could not load network filter options');
@@ -65,7 +66,7 @@ export default function NetworkActivity() {
   useEffect(() => {
     let active = true;
     getNetworkTelemetryStatus()
-      .then((response) => { if (active) setStatus(response.data); })
+      .then((response) => { if (active) { setStatus(response.data); setStatusError(''); } })
       .catch((err) => {
         if (active) setStatusError(err.response?.data?.error || 'Could not load network telemetry settings');
       });
