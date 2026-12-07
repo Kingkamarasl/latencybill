@@ -1585,7 +1585,12 @@ app.get('/api/vouchers/export.csv', authenticateToken, requireStaff, async (req,
       WHERE v.tenant_id = $1 ${clauses.length ? 'AND ' + clauses.join(' AND ') : ''}
       ORDER BY v.created_at DESC LIMIT 10000
     `, params);
-    const cell = (value) => '"' + String(value == null ? '' : value).replace(/"/g, '""') + '"';
+    const cell = (value) => {
+      let text = String(value == null ? '' : value);
+      // Prevent spreadsheet formula execution when CSVs are opened in office software.
+      if (/^[=+\\-@\\t\\r]/.test(text)) text = "'" + text;
+      return '"' + text.replace(/"/g, '""') + '"';
+    };
     const rows = [['Code','Batch','Plan','Amount','Currency','Status','Used','Max uses','Expires at','Created at','Redeemed by'],
       ...result.rows.map(v => [v.code,v.batch_id,v.plan_name,v.amount_paid,v.currency,v.status,v.used_count,v.max_uses,v.expires_at,v.created_at,v.redeemed_by])];
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -1600,7 +1605,7 @@ app.get('/api/vouchers/export.csv', authenticateToken, requireStaff, async (req,
 app.post('/api/vouchers/bulk-action', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
   try {
     const { ids, action } = req.body || {};
-    if (!Array.isArray(ids) || ids.length < 1 || ids.length > 500 || ids.some(id => typeof id !== 'string')) {
+    if (!Array.isArray(ids) || ids.length < 1 || ids.length > 500 || ids.some(id => typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id))) {
       return res.status(400).json({ error: 'Select between 1 and 500 vouchers' });
     }
     const transitions = {
