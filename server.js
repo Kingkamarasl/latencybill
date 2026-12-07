@@ -2912,13 +2912,53 @@ app.get('/api/devices/:id/config/:section', authenticateToken, requireStaff, nas
 });
 
 app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  let operationId = null;
   try {
     const device = await getOwnedDevice(req.params.id, req.tenant.id);
     if (!device) return res.status(404).json({ error: 'Device not found' });
 
-    const { op, id, attrs, autoRevertMinutes } = req.body || {};
-    const sectionDef = routerosService.CONFIG_SECTIONS[req.params.section];
-    if (!sectionDef) return res.status(400).json({ error: `Unknown config section '${req.params.section}'` });
+    const { op, id, attrs = {}, autoRevertMinutes } = req.body || {};
+    const section = req.params.section;
+    const sectionDef = routerosService.CONFIG_SECTIONS[section];
+    if (!sectionDef) return res.status(400).json({ error: `Unknown config section '${section}'` });
+    if (!['add', 'set', 'remove'].includes(op)) return res.status(400).json({ error: 'Invalid configuration operation' });
+    if (!attrs || typeof attrs !== 'object' || Array.isArray(attrs)) return res.status(400).json({ error: 'Configuration attributes must be an object' });
+    if (op === 'remove' && Object.keys(attrs).length) return res.status(400).json({ error: 'remove does not accept configuration attributes' });
+
+    // Validate and persist only the same allowlisted scalar attributes the
+    // RouterOS service will send. No credentials/private keys enter the audit.
+    const allowedKeys = op === 'add' ? (sectionDef.addKeys || []) : (op === 'set' ? (sectionDef.setKeys || []) : []);
+    const safeParameters = { section, op };
+    if (id !== undefined && id !== null) safeParameters.itemId = String(id).slice(0, 100);
+    for (const [key, value] of Object.entries(attrs)) {
+      if (!allowedKeys.includes(key)) return res.status(400).json({ error: `Attribute '${key}' is not allowed on this section` });
+      if (!['string', 'number', 'boolean'].includes(typeof value)) return res.status(400).json({ error: `Attribute '${key}' must be a scalar value` });
+      safeParameters[`attr_${key}`] = String(value).slice(0, 500);
+    }
+    // Reuse the service's validation for control characters and length limits.
+    routerosService.buildAttrWords(sectionDef, op === 'remove' ? 'set' : op, {});
+
+    const auditClient = await pool.connect();
+    try {
+      await auditClient.query('BEGIN');
+      const inserted = await auditClient.query(`
+        INSERT INTO router_operations (tenant_id, device_id, actor_id, actor_name, action, parameters)
+        VALUES ($1, $2, $3, $4, 'configMutation', $5::jsonb)
+        RETURNING id
+      `, [req.tenant.id, device.id, req.user.id || null,
+        req.user.username || req.user.email || null, JSON.stringify(safeParameters)]);
+      operationId = inserted.rows[0].id;
+      await auditClient.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, 'requested', $3::jsonb)
+      `, [operationId, req.tenant.id, JSON.stringify({ section, op })]);
+      await auditClient.query('COMMIT');
+    } catch (auditErr) {
+      try { await auditClient.query('ROLLBACK'); } catch (_) {}
+      throw auditErr;
+    } finally {
+      auditClient.release();
+    }
 
     // Safe-mode style protection: risky sections get a pre-change snapshot and
     // an auto-revert deadline unless the caller explicitly opts out (0).
@@ -2932,38 +2972,88 @@ app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('adm
     if (wantsRevert) {
       try {
         preChangeBackup = await saveSnapshot(device, {
-          label: `pre-change:${req.params.section}:${op}`,
+          label: `pre-change:${section}:${op}`,
           source: 'pre-change', createdBy: req.user.id, tenantId: req.tenant.id
         });
       } catch (snapErr) {
-        return res.status(409).json({ error: 'Pre-change snapshot failed, change refused (safe mode): ' + snapErr.message });
+        await pool.query(`
+          UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1
+          WHERE id = $2 AND tenant_id = $3 AND status = 'requested'
+        `, [(`Pre-change snapshot failed; configuration change was refused: ${snapErr.message}`).slice(0, 1000), operationId, req.tenant.id]);
+        await pool.query(`
+          INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+          VALUES ($1, $2, 'failed', $3::jsonb)
+        `, [operationId, req.tenant.id, JSON.stringify({ reason: 'pre-change snapshot failed' })]);
+        return res.status(409).json({ error: 'Pre-change snapshot failed, change refused (safe mode): ' + snapErr.message, operationId });
       }
     }
 
     let result;
     try {
-      result = await routerosService.mutateConfigSection(device, req.params.section, { op, id, attrs });
+      result = await routerosService.mutateConfigSection(device, section, { op, id, attrs });
     } catch (err) {
-      // The change failed — don't leave a pointless revert job armed
       if (preChangeBackup) {
         await pool.query('DELETE FROM config_revert_jobs WHERE backup_id = $1 AND status = $2', [preChangeBackup.meta.id, 'pending']);
       }
+      await pool.query(`
+        UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1
+        WHERE id = $2 AND tenant_id = $3 AND status = 'requested'
+      `, [String(err.message || 'Router configuration change failed').slice(0, 1000), operationId, req.tenant.id]);
+      await pool.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, 'failed', $3::jsonb)
+      `, [operationId, req.tenant.id, JSON.stringify({ error: String(err.message || 'Router configuration change failed').slice(0, 500) })]);
       throw err;
     }
 
+    let rollbackScheduleWarning = null;
     if (preChangeBackup) {
-      revertJob = await createRevertJob({
-        tenantId: req.tenant.id, deviceId: device.id, backupId: preChangeBackup.meta.id,
-        reason: `${req.params.section}/${op} change`, minutes: revertMinutes, createdBy: req.user.id
-      });
+      try {
+        revertJob = await createRevertJob({
+          tenantId: req.tenant.id, deviceId: device.id, backupId: preChangeBackup.meta.id,
+          reason: `${section}/${op} change`, minutes: revertMinutes, createdBy: req.user.id
+        });
+      } catch (revertErr) {
+        // The router mutation succeeded. Report it as such and surface the
+        // rollback scheduling failure instead of implying the mutation failed.
+        rollbackScheduleWarning = String(revertErr.message || 'Could not schedule automatic rollback').slice(0, 500);
+      }
     }
 
-    res.json({ ...result, revertJob });
+    const summary = {
+      ok: true, section, op,
+      preChangeBackupId: preChangeBackup ? preChangeBackup.meta.id : null,
+      revertJobId: revertJob ? revertJob.id : null,
+      rollbackScheduleWarning
+    };
+    try {
+      await pool.query(`
+        UPDATE router_operations SET status = 'succeeded', completed_at = NOW(), result_summary = $1::jsonb,
+          verification_message = $2
+        WHERE id = $3 AND tenant_id = $4 AND status = 'requested'
+      `, [JSON.stringify(summary), rollbackScheduleWarning, operationId, req.tenant.id]);
+      await pool.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, 'succeeded', $3::jsonb)
+      `, [operationId, req.tenant.id, JSON.stringify(summary)]);
+    } catch (auditErr) {
+      console.error('Configuration mutation succeeded but audit finalization failed:', auditErr);
+      rollbackScheduleWarning = rollbackScheduleWarning || 'Configuration changed, but the final audit status could not be saved. Refresh operation history before retrying.';
+    }
+
+    res.json({ ...result, revertJob, operationId, ...(rollbackScheduleWarning ? { operationWarning: rollbackScheduleWarning } : {}) });
   } catch (err) {
-    res.status(routerErrorStatus(err)).json({ error: err.message });
+    if (operationId) {
+      try {
+        await pool.query(`
+          UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1
+          WHERE id = $2 AND tenant_id = $3 AND status = 'requested'
+        `, [String(err.message || 'Configuration operation failed').slice(0, 1000), operationId, req.tenant.id]);
+      } catch (auditErr) { console.error('Failed to finalize configuration operation audit:', auditErr); }
+    }
+    res.status(routerErrorStatus(err)).json({ error: err.message, operationId });
   }
 });
-
 // --- Config backups, diff, restore --------------------------------------------
 
 app.get('/api/devices/:id/backups', authenticateToken, requireStaff, nasFlag, async (req, res) => {
