@@ -668,14 +668,23 @@ app.delete('/api/network-policies/:id', authenticateToken, requireRole('admin', 
 });
 
 app.get('/api/network-policies/router-script', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  const deviceId = String(req.query.deviceId || '');
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(deviceId)) {
+    return res.status(400).json({ error: 'Select a valid target router' });
+  }
   try {
+    const device = await pool.query(
+      'SELECT id, name FROM mikrotik_devices WHERE id = $1 AND tenant_id = $2 AND is_active = TRUE',
+      [deviceId, req.tenant.id]
+    );
+    if (!device.rows.length) return res.status(404).json({ error: 'Active tenant router not found' });
     const result = await pool.query(
       'SELECT id, blocked_domains, address_list_name, is_active FROM network_access_policies WHERE tenant_id = $1 ORDER BY name',
       [req.tenant.id]
     );
-    const script = buildRouterPolicyScript(result.rows);
+    const script = '# Target router ID: ' + device.rows[0].id + '\\n' + buildRouterPolicyScript(result.rows);
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="latencybill-network-policy.rsc"');
+    res.setHeader('Content-Disposition', 'attachment; filename="latencybill-policy-' + device.rows[0].id + '.rsc"');
     res.send(script);
   } catch (err) {
     console.error('Router policy script generation failed:', err);
