@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { listSessions, disconnectCustomer, coaCustomer, updateCustomer } from '@/lib/api';
+import { getAuth, listSessions, disconnectCustomer, coaCustomer, updateCustomer } from '@/lib/api';
 import { type Session } from '@/lib/types';
 import { RefreshCw, Power, BarChart2 } from 'lucide-react';
 
@@ -147,7 +147,7 @@ export default function Sessions() {
               </tr>
             ) : sessions.length === 0 ? (
               <tr>
-                <td colSpan={7} className="py-8 text-center text-gray-500">No active sessions</td>
+                <td colSpan={8} className="py-8 text-center text-gray-500">No active sessions</td>
               </tr>
             ) : (
               sessions.map((s) => (
@@ -162,23 +162,27 @@ export default function Sessions() {
                     {new Date(s.start_time).toLocaleString()}
                   </td>
                   <td className="px-6 py-4 flex gap-2">
-                    <button
-                      onClick={() => handleDisconnect(s.id)}
-                      className="px-3 py-1 text-xs rounded bg-red-50 text-red-600 hover:bg-red-100"
-                    >
-                      <Power className="h-3 w-3" /> Kick
-                    </button>
-                    <button
-                      onClick={() => handleCoA(s.id, '1024k/512k')}
-                      className="px-3 py-1 text-xs rounded bg-blue-50 text-blue-600 hover:bg-blue-100"
-                    >
-                      <BarChart2 className="h-3 w-3" /> CoA
-                    </button>
-                    {s.customer_status === 'suspended' ? (
+                    {canManage && (
+                      <button
+                        onClick={() => handleDisconnect(s.customer_id)}
+                        className="px-3 py-1 text-xs rounded bg-red-50 text-red-600 hover:bg-red-100"
+                      >
+                        <Power className="h-3 w-3" /> Kick
+                      </button>
+                    )}
+                    {canApplyCoA && (
+                      <button
+                        onClick={() => handleCoA(s.customer_id, '1024k/512k')}
+                        className="px-3 py-1 text-xs rounded bg-blue-50 text-blue-600 hover:bg-blue-100"
+                      >
+                        <BarChart2 className="h-3 w-3" /> CoA
+                      </button>
+                    )}
+                    {canManage && (s.customer_status === 'suspended' ? (
                       <button onClick={() => handleUnblock(s)} className="px-3 py-1 text-xs rounded bg-green-50 text-green-700 hover:bg-green-100">Unblock</button>
                     ) : (
                       <button onClick={() => handleBlock(s)} className="px-3 py-1 text-xs rounded bg-amber-50 text-amber-800 hover:bg-amber-100">Block</button>
-                    )}
+                    ))}
                   </td>
                 </tr>
               ))
