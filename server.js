@@ -146,6 +146,13 @@ async function resolvePaymentGateway() {
     return gateway;
   }
 
+  if (PAYMENT_PROVIDER !== 'mock') {
+    throw new Error(`Unsupported payment provider: ${PAYMENT_PROVIDER}`);
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Mock payment provider is disabled in production; configure a real provider in Platform Admin');
+  }
+
   const cacheKey = `mock:${PAYMENT_CURRENCY}`;
   if (paymentGatewayCache && paymentGatewayCache.key === cacheKey) return paymentGatewayCache.gateway;
   const gateway = new MockGateway({ currency: PAYMENT_CURRENCY });
