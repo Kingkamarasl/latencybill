@@ -239,15 +239,69 @@ export type ConfigSectionName =
 export interface Session {
   id: string;
   session_id: string;
+  customer_id: string;
+  device_id: string;
   calling_station_id?: string | null;
   framed_ip_address?: string | null;
   input_octets: number;
   output_octets: number;
+  input_packets?: number;
+  output_packets?: number;
   start_time: string;
   stop_time?: string | null;
   is_active: boolean;
   customer_name: string;
+  customer_status: string;
+  blocked_at?: string | null;
+  block_reason?: string | null;
   device_name: string;
+  router_ip?: string;
+}
+
+export interface SubscriberActivity {
+  customer: {
+    id: string;
+    username: string;
+    status: string;
+    mac_address?: string | null;
+    expiry_date?: string | null;
+    blocked_at?: string | null;
+    block_reason?: string | null;
+    plan_name?: string | null;
+  };
+  summary: {
+    total_sessions: number;
+    active_sessions: number;
+    total_download_octets: number;
+    total_upload_octets: number;
+    last_connected_at?: string | null;
+  };
+  sessions: Array<{
+    id: string;
+    session_id: string;
+    calling_station_id?: string | null;
+    framed_ip_address?: string | null;
+    input_octets: number;
+    output_octets: number;
+    start_time: string;
+    stop_time?: string | null;
+    is_active: boolean;
+    terminate_cause?: string | null;
+    device_name?: string | null;
+    router_ip?: string | null;
+  }>;
+  accounting: Array<{
+    session_id: string;
+    acct_status_type: string;
+    acct_input_octets?: number;
+    acct_output_octets?: number;
+    acct_session_time?: number;
+    acct_terminate_cause?: string | null;
+    nas_ip_address?: string | null;
+    calling_station_id?: string | null;
+    framed_ip_address?: string | null;
+    received_at: string;
+  }>;
 }
 
 export interface Invoice {
