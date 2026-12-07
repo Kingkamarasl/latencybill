@@ -1343,6 +1343,10 @@ async function completeWebhookPayment({ provider, invoiceId, customerId, amount,
       await client.query('COMMIT');
       return { ok: true, duplicate: true, invoicePaid: invoice.status === 'paid' };
     }
+    if (invoice.status === 'paid') {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'Invoice is already marked paid' };
+    }
     const paidBefore = await client.query(
       "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND tenant_id = $2 AND status = 'completed'",
       [invoiceId, invoice.tenant_id]
