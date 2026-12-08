@@ -1,12 +1,7 @@
 import axios, { AxiosError } from 'axios';
 import {
-<<<<<<< HEAD
-  type User, type Customer, type Plan, type Device, type Session,
-  type Invoice, type Payment, type Voucher, type VoucherBatch, type Reseller, type Stats,
-=======
   type User, type Customer, type Plan, type Device, type Session, type ConnectedUser, type CustomerActivityResponse,
-  type Invoice, type Payment, type Voucher, type Reseller, type Stats,
->>>>>>> main
+  type Invoice, type Payment, type Voucher, type VoucherBatch, type Reseller, type Stats,
   type SupportTicket, type NetworkAlert, type BandwidthSnapshot,
   type DeviceHealth, type WireguardOnboarding,
   type RouterEnrollment, type AdoptionChecklist, type CreateEnrollmentResponse,
