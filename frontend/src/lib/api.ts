@@ -1,13 +1,19 @@
 import axios, { AxiosError } from 'axios';
 import {
+<<<<<<< HEAD
   type User, type Customer, type Plan, type Device, type Session,
+  type Invoice, type Payment, type Voucher, type VoucherBatch, type Reseller, type Stats,
+=======
+  type User, type Customer, type Plan, type Device, type Session, type ConnectedUser, type CustomerActivityResponse,
   type Invoice, type Payment, type Voucher, type Reseller, type Stats,
+>>>>>>> main
   type SupportTicket, type NetworkAlert, type BandwidthSnapshot,
   type DeviceHealth, type WireguardOnboarding,
   type RouterEnrollment, type AdoptionChecklist, type CreateEnrollmentResponse,
   type DeviceDetail, type DeviceDiscovery, type RouterRecord,
   type ConfigBackupMeta, type ConfigBackup, type ConfigDiff,
-  type RevertJob, type TerminalSession,
+  type RevertJob, type TerminalSession, type RouterOperation,
+  type RouterFirmwareInventory, type RouterMaintenanceWindow, type RouterMaintenanceTaskType,
 } from './types';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:3000';
@@ -75,6 +81,16 @@ export const disconnectCustomer = (id: string) =>
   api.post(`/api/customers/${id}/disconnect`);
 export const coaCustomer = (id: string, rateLimit: string) =>
   api.post(`/api/customers/${id}/coa`, { rate_limit: rateLimit });
+export const setCustomerAccess = (id: string, blocked: boolean, reason?: string) =>
+  api.post<{ customer: Customer; blocked: boolean; sessionsAttempted: number; sessionsDisconnected: number; sessionsFailed: number }>(
+    `/api/customers/${id}/access`, { blocked, reason }
+  );
+export const getCustomerActivity = (id: string, limit = 50) =>
+  api.get<CustomerActivityResponse>(`/api/customers/${id}/activity`, { params: { limit } });
+export const listConnectedUsers = (search?: string) =>
+  api.get<ConnectedUser[]>('/api/network/connected-users', { params: { search } });
+export const disconnectSession = (id: string) =>
+  api.post<{ success: boolean; sessionId: string; message: string }>(`/api/sessions/${id}/disconnect`);
 export const expiringSoon = (days?: string) =>
   api.get<Customer[]>('/api/expiring-soon', { params: { days } });
 
@@ -84,6 +100,20 @@ export const createPlan = (data: any) => api.post<Plan>('/api/plans', data);
 
 // Devices
 export const listDevices = () => api.get<Device[]>('/api/devices');
+export const getRouterFirmwareInventory = () =>
+  api.get<RouterFirmwareInventory>('/api/devices/maintenance/inventory');
+export const listRouterMaintenanceWindows = () =>
+  api.get<RouterMaintenanceWindow[]>('/api/devices/maintenance/windows');
+export const createRouterMaintenanceWindow = (data: {
+  title: string; notes?: string; startsAt: string; endsAt: string; timezone: string;
+  tasks: Array<{ deviceId: string; taskType: RouterMaintenanceTaskType }>;
+}) => api.post<RouterMaintenanceWindow>('/api/devices/maintenance/windows', data);
+export const cancelRouterMaintenanceWindow = (id: string) =>
+  api.post<{ id: string; status: string; updated_at: string }>(`/api/devices/maintenance/windows/${id}/cancel`, {});
+export const approveRouterMaintenanceWindow = (id: string) =>
+  api.post<{ id: string; approval_status: 'approved'; approved_by: string; approved_at: string; message: string }>(
+    `/api/devices/maintenance/windows/${id}/approve`, {}
+  );
 export const createDevice = (data: any) => api.post<Device>('/api/devices', data);
 export const updateDevice = (id: string, data: any) => api.patch<Device>(`/api/devices/${id}`, data);
 export const getDeviceHealth = (id: string) => api.get<DeviceHealth>(`/api/devices/${id}/health`);
@@ -119,6 +149,14 @@ export const getDeviceDetail = (id: string) => api.get<DeviceDetail>(`/api/devic
 export const getDeviceDiscovery = (id: string) => api.get<DeviceDiscovery>(`/api/devices/${id}/discovery`);
 export const runDeviceAction = (id: string, action: string, params?: Record<string, unknown>) =>
   api.post<Record<string, unknown>>(`/api/devices/${id}/actions`, { action, params });
+export const listRouterOperations = (id: string) =>
+  api.get<RouterOperation[]>(`/api/devices/${id}/operations`);
+export const recordRouterOperationVerification = (
+  deviceId: string, operationId: string,
+  data: { status: 'verified' | 'verification_timeout'; attempts: number; version?: string | null; uptime?: string | null; message: string },
+) => api.post<{ id: string; status: string }>(
+  `/api/devices/${deviceId}/operations/${operationId}/verification`, data,
+);
 export const getConfigSection = (id: string, section: string) =>
   api.get<{ section: string; records: RouterRecord[] }>(`/api/devices/${id}/config/${section}`);
 export const mutateConfigSection = (
@@ -158,8 +196,13 @@ export const manualPayment = (data: any) => api.post('/api/payments/manual', dat
 export const mockWebhook = (data: any) => api.post('/api/webhooks/mock', data);
 
 // Vouchers
-export const listVouchers = (params?: { status?: string; batchId?: string; planId?: string }) =>
+export const listVouchers = (params?: { status?: string; batchId?: string; planId?: string; search?: string }) =>
   api.get<Voucher[]>('/api/vouchers', { params });
+export const listVoucherBatches = () => api.get<VoucherBatch[]>('/api/vouchers/batches');
+export const updateVoucherBatch = (batchId: string, action: 'disable' | 'enable' | 'expire') =>
+  api.post<{ batchId: string; action: string; affectedCount: number }>(
+    `/api/vouchers/batches/${encodeURIComponent(batchId)}/action`, { action }
+  );
 export const generateVouchers = (data: any) => api.post('/api/vouchers/generate', data);
 export const redeemVoucher = (code: string) =>
   api.post('/api/vouchers/redeem', { code });

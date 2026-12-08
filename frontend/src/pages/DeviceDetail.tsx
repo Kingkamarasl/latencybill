@@ -5,10 +5,11 @@ import {
   getConfigSection, mutateConfigSection,
   listBackups, takeBackup, getBackup, diffBackups, restoreBackup,
   listRevertJobs, confirmRevertJob, revertNow, listTerminalSessions,
+  listRouterOperations,
 } from '@/lib/api';
 import {
   type DeviceDetail, type DeviceDiscovery, type RouterRecord, type DiscoverySource,
-  type ConfigBackupMeta, type ConfigDiff, type RevertJob, type TerminalSession,
+  type ConfigBackupMeta, type ConfigDiff, type RevertJob, type TerminalSession, type RouterOperation,
 } from '@/lib/types';
 import TerminalModal from '@/components/TerminalModal';
 import { ArrowLeft, RefreshCw, Terminal as TerminalIcon } from 'lucide-react';
@@ -27,6 +28,15 @@ const SECTIONS: Record<string, {
   wireguardPeers: { label: 'WG Peers', columns: ['.id', 'public-key', 'allowed-address', 'endpoint-address', 'endpoint-port', 'persistent-keepalive', 'comment'], addKeys: ['interface', 'public-key', 'allowed-address', 'endpoint-address', 'endpoint-port', 'persistent-keepalive', 'comment'], setKeys: ['allowed-address', 'endpoint-address', 'endpoint-port', 'persistent-keepalive', 'comment', 'disabled'], canRemove: true, risky: true },
   capsmanConfigs: { label: 'CAPsMAN Configs', columns: ['.id', 'name', 'ssid', 'channel', 'country'], setKeys: ['ssid', 'channel', 'country', 'tx-power', 'comment'] },
 };
+
+type RecoveryVerification = {
+  status: 'checking' | 'online' | 'not_verified';
+  attempts: number;
+  version: string | null;
+  uptime: string | null;
+  message: string;
+};
+
 
 type Tab = 'overview' | 'discovered' | 'manage' | 'backups' | 'terminal';
 
@@ -92,6 +102,7 @@ export default function DeviceDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
+  const [actionResult, setActionResult] = useState<{ action: string; data: Record<string, unknown>; verification?: RecoveryVerification } | null>(null);
 
   // Manage tab state
   const [section, setSection] = useState<string>('interfaces');
@@ -107,6 +118,16 @@ export default function DeviceDetailPage() {
   const [viewing, setViewing] = useState<{ label?: string | null; contents: string } | null>(null);
   const [revertJobs, setRevertJobs] = useState<RevertJob[]>([]);
   const [sessions, setSessions] = useState<TerminalSession[]>([]);
+  const [operations, setOperations] = useState<RouterOperation[]>([]);
+
+  const loadOperations = useCallback(async () => {
+    try {
+      const res = await listRouterOperations(id);
+      setOperations(res.data);
+    } catch {
+      // Operation history is additive; keep the rest of the router page usable if unavailable.
+    }
+  }, [id]);
 
   const loadDetail = useCallback(async () => {
     try {
@@ -122,7 +143,40 @@ export default function DeviceDetailPage() {
     // Load the selected router from the API when its id changes.
     // oxlint-disable-next-line react/set-state-in-effect
     loadDetail();
-  }, [loadDetail]);
+    loadOperations();
+  }, [loadDetail, loadOperations]);
+
+  // Recovery checks are performed by the durable server-side worker, not by
+  // this browser tab. Poll history only while an operation is awaiting proof.
+  useEffect(() => {
+    if (!operations.some(operation => operation.status === 'dispatched')) return;
+    const timer = window.setInterval(() => { void loadOperations(); }, 15000);
+    return () => window.clearInterval(timer);
+  }, [operations, loadOperations]);
+
+  useEffect(() => {
+    const operationId = actionResult?.data.operationId;
+    if (typeof operationId !== 'string' || !actionResult?.verification) return;
+    const operation = operations.find(item => item.id === operationId);
+    if (!operation) return;
+    const targetStatus = operation.status === 'verified' ? 'online'
+      : operation.status === 'verification_timeout' ? 'not_verified' : 'checking';
+    if (targetStatus === actionResult.verification.status) return;
+    if (targetStatus === 'checking') return;
+    setActionResult(previous => previous ? ({
+      ...previous,
+      verification: {
+        status: targetStatus,
+        attempts: operation.verification_attempts || 0,
+        version: operation.verified_version || null,
+        uptime: operation.verified_uptime || null,
+        message: operation.verification_message || (targetStatus === 'online'
+          ? 'RouterOS API reconnected and returned live system data.'
+          : 'The background worker could not verify recovery. Do not repeat the reboot or upgrade command.')
+      }
+    }) : previous);
+    if (targetStatus === 'online') void loadDetail();
+  }, [operations, actionResult, loadDetail]);
 
   useEffect(() => {
     if (tab === 'discovered' && !discovery) {
@@ -162,9 +216,32 @@ export default function DeviceDetailPage() {
     }
   };
 
-  const handleAction = (action: string, params?: Record<string, unknown>, confirmMsg?: string) => {
+  const handleAction = async (action: string, params?: Record<string, unknown>, confirmMsg?: string) => {
     if (confirmMsg && !confirm(confirmMsg)) return;
-    act(() => runDeviceAction(id, action, params));
+    setBusy(true);
+    setActionResult(null);
+    try {
+      const res = await runDeviceAction(id, action, params);
+      if (action === 'reboot' || action === 'installUpgrade') {
+        setActionResult({
+          action,
+          data: res.data,
+          verification: {
+            status: 'checking', attempts: 0, version: null, uptime: null,
+            message: 'Command accepted. A durable background verification job has been queued. It continues after you close this page when the automation worker is running.'
+          }
+        });
+        await loadOperations();
+      } else {
+        setActionResult({ action, data: res.data });
+        await loadOperations();
+        await loadDetail();
+      }
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Action failed');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleKick = (mac: string) => {
@@ -228,6 +305,13 @@ export default function DeviceDetailPage() {
   if (!detail) return <div className="text-gray-500">Loading…</div>;
 
   const { device, diagnostics } = detail;
+  const healthResource = actionResult?.action === 'systemHealth' && actionResult.data.resource && typeof actionResult.data.resource === 'object'
+    ? actionResult.data.resource as Record<string, unknown> : {};
+  const boardHealth = actionResult?.action === 'systemHealth' && actionResult.data.boardHealth && typeof actionResult.data.boardHealth === 'object'
+    ? actionResult.data.boardHealth as Record<string, unknown> : {};
+  const systemClock = actionResult?.action === 'systemHealth' && actionResult.data.clock && typeof actionResult.data.clock === 'object'
+    ? actionResult.data.clock as Record<string, unknown> : {};
+  const memoryMb = (value: unknown) => Number.isFinite(Number(value)) ? `${(Number(value) / 1048576).toFixed(0)} MB` : 'Not reported';
   const tabs: { key: Tab; label: string }[] = [
     { key: 'overview', label: 'Overview' },
     { key: 'discovered', label: 'Discovered devices' },
@@ -308,6 +392,7 @@ export default function DeviceDetailPage() {
             <h4 className="font-semibold text-gray-800">Router actions</h4>
             <div className="flex flex-wrap gap-2">
               <button disabled={busy} onClick={() => handleAction('checkUpgrade')} className="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200 text-xs">Check firmware</button>
+              <button disabled={busy} onClick={() => handleAction('systemHealth')} className="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200 text-xs">Live system health</button>
               <button disabled={busy} onClick={() => handleAction('installUpgrade', { confirm: true }, 'Install firmware upgrade? The router WILL reboot. A pre-upgrade snapshot is taken first.')} className="px-3 py-1.5 rounded bg-orange-50 text-orange-700 hover:bg-orange-100 text-xs">Upgrade firmware</button>
               <button disabled={busy} onClick={() => {
                 const name = prompt('New router identity name:');
@@ -320,6 +405,119 @@ export default function DeviceDetailPage() {
               }} className="px-3 py-1.5 rounded bg-gray-100 hover:bg-gray-200 text-xs">PoE status</button>
             </div>
             <p className="text-xs text-gray-400">Firmware upgrade is irreversible on the router — a config snapshot is stored before it runs.</p>
+            {actionResult && (
+              <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs text-blue-900 space-y-2">
+                <div className="font-semibold">
+                  {actionResult.action === 'checkUpgrade' ? 'RouterOS update check result' :
+                    actionResult.action === 'systemHealth' ? 'Live RouterOS system health' :
+                    actionResult.action === 'installUpgrade' ? 'RouterOS upgrade operation' :
+                    actionResult.action === 'reboot' ? 'Router reboot operation' :
+                    `Action result: ${actionResult.action}`}
+                </div>
+                {actionResult.action === 'systemHealth' ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>Router identity: <strong>{String(actionResult.data.identity && typeof actionResult.data.identity === 'object' ? (actionResult.data.identity as Record<string, unknown>).name || device.name : device.name)}</strong></div>
+                    <div>RouterOS: <strong>{String(healthResource.version || device.version || 'Not reported')}</strong></div>
+                    <div>Board: <strong>{String(healthResource['board-name'] || device.model || 'Not reported')}</strong></div>
+                    <div>Uptime: <strong>{String(healthResource.uptime || 'Not reported')}</strong></div>
+                    <div>CPU load: <strong>{String(healthResource['cpu-load'] ?? 'Not reported')}{healthResource['cpu-load'] !== undefined ? '%' : ''}</strong></div>
+                    <div>Free memory: <strong>{memoryMb(healthResource['free-memory'])}</strong></div>
+                    <div>Total memory: <strong>{memoryMb(healthResource['total-memory'])}</strong></div>
+                    <div>Temperature: <strong>{String(boardHealth.temperature || healthResource.temperature || 'Not supported')}</strong></div>
+                    <div>Voltage: <strong>{String(boardHealth.voltage || 'Not supported')}</strong></div>
+                    <div>Router clock: <strong>{String(systemClock.time || 'Not reported')} {String(systemClock.date || '')}</strong></div>
+                    {actionResult.data.partial === true && <div className="sm:col-span-2 text-amber-700">Some health fields are not supported or unavailable on this router.</div>}
+                  </div>
+                ) : actionResult.action === 'checkUpgrade' ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>Installed version: <strong>{String(actionResult.data.installedVersion || device.version || 'Not reported')}</strong></div>
+                    <div>Latest version: <strong>{String(actionResult.data.latestVersion || 'Not reported')}</strong></div>
+                    <div>Status: <strong>{String(actionResult.data.status || 'Unknown')}</strong></div>
+                    <div>Update channel: <strong>{String(actionResult.data.channel || 'Not reported')}</strong></div>
+                    <div>Update available: <strong>{actionResult.data.updateAvailable === true ? 'Yes' : actionResult.data.updateAvailable === false ? 'No' : 'Unknown'}</strong></div>
+                    {Boolean(actionResult.data.message) && <div className="sm:col-span-2">{String(actionResult.data.message)}</div>}
+                    {actionResult.data.partial === true && <div className="sm:col-span-2 text-amber-700">Some firmware inventory fields could not be read.</div>}
+                  </div>
+                ) : (
+                  <>
+                    <p>{String(actionResult.data.note || (actionResult.data.ok ? 'Router action completed.' : 'Router action returned.'))}</p>
+                    {(actionResult.action === 'installUpgrade' || actionResult.action === 'reboot') && !actionResult.verification && (
+                      <p className="font-medium">The API accepted the command; router recovery has not been checked.</p>
+                    )}
+                    {actionResult.verification && (
+                      <div className="rounded border border-blue-200 bg-white p-2 space-y-1">
+                        <div className="font-semibold">
+                          {actionResult.verification.status === 'checking' ? 'Checking router recovery…' :
+                            actionResult.verification.status === 'online' ? 'Router is back online' :
+                            'Router recovery not verified'}
+                        </div>
+                        <p>{actionResult.verification.message}</p>
+                        {actionResult.verification.status !== 'checking' && (
+                          <p>Checks: {actionResult.verification.attempts}
+                            {actionResult.verification.version ? ' · RouterOS ' + actionResult.verification.version : ''}
+                            {actionResult.verification.uptime ? ' · Uptime ' + actionResult.verification.uptime : ''}
+                          </p>
+                        )}
+                        {actionResult.verification.status === 'not_verified' && (
+                          <p className="font-medium">Use Live system health to check again once the router is reachable. Do not repeat the reboot or upgrade command just because verification timed out.</p>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+                <button onClick={() => setActionResult(null)} className="text-blue-700 underline">Dismiss</button>
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white rounded-xl shadow border border-gray-200 p-4 text-sm lg:col-span-2">
+            <div className="flex items-center justify-between mb-2">
+              <h4 className="font-semibold text-gray-800">Router operation history</h4>
+              <button onClick={loadOperations} className="text-xs text-blue-700 hover:underline">Refresh history</button>
+            </div>
+            {operations.length === 0 ? (
+              <p className="text-sm text-gray-400 py-2">No recorded router operations yet.</p>
+            ) : (
+              <div className="divide-y divide-gray-100">
+                {operations.slice(0, 20).map(operation => (
+                  <div key={operation.id} className="py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                    <div>
+                      <div className="font-medium text-gray-800">
+                        {operation.action === 'configMutation'
+                          ? `${operation.parameters.section || 'Router'} · ${operation.parameters.op || 'configuration change'}`
+                          : operation.action}
+                        <span className="text-gray-400 font-normal"> · {operation.actor_name || 'Unknown operator'}</span>
+                      </div>
+                      <div className="text-xs text-gray-500">{new Date(operation.requested_at).toLocaleString()}</div>
+                      {operation.action === 'configMutation' && operation.parameters.itemId && (
+                        <div className="text-xs text-gray-500">RouterOS item: {operation.parameters.itemId}</div>
+                      )}
+                      {operation.action === 'configMutation' && Object.entries(operation.parameters)
+                        .filter(([key]) => key.startsWith('attr_')).length > 0 && (
+                        <div className="text-xs text-gray-500">
+                          Changed: {Object.entries(operation.parameters).filter(([key]) => key.startsWith('attr_'))
+                            .slice(0, 6).map(([key, value]) => `${key.slice(5)}=${value}`).join(' · ')}
+                        </div>
+                      )}
+                      {operation.action === 'configMutation' && Boolean(operation.result_summary?.preChangeBackupId) && (
+                        <div className="text-xs text-blue-700">Pre-change backup: {String(operation.result_summary?.preChangeBackupId)}</div>
+                      )}
+                      {operation.action === 'configMutation' && Boolean(operation.result_summary?.revertJobId) && (
+                        <div className="text-xs text-blue-700">Automatic rollback job: {String(operation.result_summary?.revertJobId)}</div>
+                      )}
+                      {operation.error_message && <div className="text-xs text-red-600">{operation.error_message}</div>}
+                      {operation.verification_message && <div className="text-xs text-gray-500">{operation.verification_message}</div>}
+                      {operation.verified_version && <div className="text-xs text-gray-500">RouterOS {operation.verified_version}{operation.verified_uptime ? ' · Uptime ' + operation.verified_uptime : ''}</div>}
+                    </div>
+                    <span className={`text-xs rounded-full px-2 py-1 w-fit ${
+                      ['verified', 'succeeded'].includes(operation.status) ? 'bg-green-100 text-green-700' :
+                      ['failed', 'verification_timeout'].includes(operation.status) ? 'bg-red-100 text-red-700' :
+                      'bg-amber-100 text-amber-700'
+                    }`}>{operation.status.replaceAll('_', ' ')}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="bg-white rounded-xl shadow border border-gray-200 p-4 text-sm lg:col-span-2">

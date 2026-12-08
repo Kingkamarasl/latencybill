@@ -27,8 +27,10 @@ const { createRateLimiter } = require('../../lib/enrollment-service');
 const { makePlatformGuards } = require('./guards');
 const { registerPlatformAuditRoutes } = require('./audit');
 const { registerPlatformTenantRoutes } = require('./tenants');
+const { registerPlatformAutomationRoutes } = require('./automation');
+const { registerPlatformPaymentIntegrationRoutes } = require('./payment-integrations');
 
-function createPlatformAdminRouter({ authService, rbac, featureFlags, config, auditService = null, tenantsService = null }) {
+function createPlatformAdminRouter({ authService, rbac, featureFlags, config, pool = null, auditService = null, tenantsService = null }) {
   const router = express.Router();
 
   const loginLimiter = createRateLimiter({ windowMs: 900000, max: 20, message: 'Too many login attempts — try again later' });
@@ -169,10 +171,16 @@ function createPlatformAdminRouter({ authService, rbac, featureFlags, config, au
     res.json(await rbac.assignRoles(req.params.id, roleIds, req.staff.id));
   }));
 
+  // --- Central payment integrations: platform-owned credentials/config ----------------
+  if (pool) registerPlatformPaymentIntegrationRoutes(router, { pool, auditService, guards });
+
   // --- audit trail (stage 2): /audit, /audit/export, /audit/verify --------------------
   if (auditService) {
     registerPlatformAuditRoutes(router, { auditService, guards });
   }
+
+  // --- automation operations console (stage 4): read-only job observability -----------
+  if (pool) registerPlatformAutomationRoutes(router, { pool, auditService, guards });
 
   // --- tenant management (stage 3): list, Tenant 360, actions, impersonation -----------
   if (tenantsService) {

@@ -30,10 +30,14 @@ const dgram = require('dgram');
 const path = require('path');
 const radius = require('radius');
 const { sendDisconnectRequest, sendCoARequest, initCoaSocket, closeCoaSocket } = require('./lib/radius-client');
+const { validateCustomerAccessInput, validateActivityLimit, isUuid } = require('./lib/subscriber-access');
 const { generateSetupScript } = require('./lib/setup-script-generator');
 const wireguardService = require('./lib/wireguard-service');
 const { encryptSecret, decryptSecret } = require('./lib/crypto-service');
 const { StripeGateway, MockGateway } = require('./lib/payment-gateway');
+const { PlatformPaymentIntegrations } = require('./lib/platform-payment-integrations');
+const { completeWebhookPayment } = require('./lib/payment-settlement');
+const { beginWebhookDelivery, markWebhookProcessed, markWebhookFailed } = require('./lib/webhook-events');
 const NotificationService = require('./lib/notification-service');
 const { auditMiddleware, AuditLogger } = require('./lib/audit-logger');
 const { AuthServiceV2, cfg: authV2Cfg, clientIp: authClientIp } = require('./lib/auth-v2');
@@ -41,6 +45,8 @@ const { createAuthV2Router } = require('./routes/auth-v2');
 const { generateInvoiceBuffer } = require('./lib/pdf-invoice');
 const { TenantContext } = require('./lib/tenant-middleware');
 const WalletService = require('./lib/wallet-service');
+const { tenantScopedEnvironment } = require('./lib/automation/tenant-scope');
+const { enqueueJob } = require('./lib/automation/job-queue');
 const SupportService = require('./lib/support-service');
 const FeatureFlags = require('./lib/feature-flags');
 const { EnrollmentService, generateRouterSecret, generateApiPassword, createRateLimiter } = require('./lib/enrollment-service');
@@ -94,25 +100,12 @@ if (process.env.NODE_ENV === 'production') {
 }
 
 // ---------------------------------------------------------------------------
-// Payment Gateway
+// Payment Gateway configuration
 // ---------------------------------------------------------------------------
-let paymentGateway;
-const PAYMENT_PROVIDER = process.env.PAYMENT_PROVIDER || 'mock'; // mock | stripe
+const PAYMENT_PROVIDER = process.env.PAYMENT_PROVIDER || 'mock'; // legacy fallback only
 const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
 const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET;
 const PAYMENT_CURRENCY = process.env.PAYMENT_CURRENCY || 'USD';
-
-if (PAYMENT_PROVIDER === 'stripe') {
-  if (!STRIPE_SECRET_KEY || !STRIPE_WEBHOOK_SECRET) {
-    console.error('❌ STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET required for Stripe provider');
-    process.exit(1);
-  }
-  paymentGateway = new StripeGateway({ secretKey: STRIPE_SECRET_KEY, webhookSecret: STRIPE_WEBHOOK_SECRET, currency: PAYMENT_CURRENCY });
-  console.log('💳 Payment gateway: Stripe');
-} else {
-  paymentGateway = new MockGateway({ currency: PAYMENT_CURRENCY });
-  console.log('💳 Payment gateway: Mock (dev mode)');
-}
 
 // ---------------------------------------------------------------------------
 // Database pool
@@ -120,6 +113,65 @@ if (PAYMENT_PROVIDER === 'stripe') {
 const pool = new Pool({
   connectionString: DATABASE_URL,
 });
+
+// Payment provider credentials are centrally managed in Platform Admin.
+// Environment variables remain a backward-compatible fallback only.
+const platformPaymentIntegrations = new PlatformPaymentIntegrations(pool);
+let paymentGatewayCache = null;
+
+async function resolvePaymentGateway() {
+  const centralRow = await platformPaymentIntegrations.get('stripe');
+  const central = centralRow && centralRow.enabled
+    ? await platformPaymentIntegrations.runtimeConfig('stripe')
+    : null;
+  if (central) {
+    const cacheKey = `central-stripe:${central.updatedAt}`;
+    if (paymentGatewayCache && paymentGatewayCache.key === cacheKey) return paymentGatewayCache.gateway;
+    const gateway = new StripeGateway({
+      secretKey: central.secretKey,
+      webhookSecret: central.webhookSecret,
+      currency: central.currency
+    });
+    if (!gateway.stripe) throw new Error('Stripe SDK is not installed on this server');
+    paymentGatewayCache = { key: cacheKey, gateway };
+    return gateway;
+  }
+
+  // Once Platform Admin has a Stripe record, disabling it is authoritative:
+  // legacy environment credentials must not silently reactivate the provider.
+  if (centralRow && !centralRow.enabled && PAYMENT_PROVIDER === 'stripe') {
+    throw new Error('Stripe is disabled in Platform Admin; legacy environment fallback is suppressed');
+  }
+
+  if (PAYMENT_PROVIDER === 'stripe') {
+    if (!STRIPE_SECRET_KEY || !STRIPE_WEBHOOK_SECRET) {
+      throw new Error('No enabled Platform Admin Stripe integration or complete legacy Stripe credentials');
+    }
+    const cacheKey = `legacy-stripe:${PAYMENT_CURRENCY}`;
+    if (paymentGatewayCache && paymentGatewayCache.key === cacheKey) return paymentGatewayCache.gateway;
+    const gateway = new StripeGateway({
+      secretKey: STRIPE_SECRET_KEY,
+      webhookSecret: STRIPE_WEBHOOK_SECRET,
+      currency: PAYMENT_CURRENCY
+    });
+    if (!gateway.stripe) throw new Error('Stripe SDK is not installed on this server');
+    paymentGatewayCache = { key: cacheKey, gateway };
+    return gateway;
+  }
+
+  if (PAYMENT_PROVIDER !== 'mock') {
+    throw new Error(`Unsupported payment provider: ${PAYMENT_PROVIDER}`);
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Mock payment provider is disabled in production; configure a real provider in Platform Admin');
+  }
+
+  const cacheKey = `mock:${PAYMENT_CURRENCY}`;
+  if (paymentGatewayCache && paymentGatewayCache.key === cacheKey) return paymentGatewayCache.gateway;
+  const gateway = new MockGateway({ currency: PAYMENT_CURRENCY });
+  paymentGatewayCache = { key: cacheKey, gateway };
+  return gateway;
+}
 
 // ---------------------------------------------------------------------------
 // Express app
@@ -305,7 +357,7 @@ const platformTenantsService = new PlatformTenantsService({
 const rbacService = new RbacService(pool);
 app.use('/api/platform', createPlatformAdminRouter({
   authService: platformAuthService, rbac: rbacService, featureFlags,
-  config: platformConfig, auditService: platformAuditService,
+  config: platformConfig, pool, auditService: platformAuditService,
   tenantsService: platformTenantsService
 }));
 console.log('🛡️ Platform Admin (staff realm + RBAC + audit + tenants): mounted (flag: platform_admin)');
@@ -433,6 +485,49 @@ app.get('/api/customers/:id', authenticateToken, requireStaff, async (req, res) 
   }
 });
 
+app.get('/api/customers/:id/activity', authenticateToken, requireStaff, async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid customer ID' });
+  const limit = validateActivityLimit(req.query.limit, 50);
+  if (limit === null) return res.status(400).json({ error: 'limit must be between 1 and 100' });
+  try {
+    const customer = await pool.query(
+      'SELECT id, username, status FROM customers WHERE id = $1 AND tenant_id = $2',
+      [req.params.id, req.tenant.id]
+    );
+    if (!customer.rows.length) return res.status(404).json({ error: 'Customer not found' });
+
+    const [sessions, totals] = await Promise.all([
+      pool.query(`
+        SELECT s.id, s.session_id, s.calling_station_id, s.framed_ip_address::text AS ip_address,
+               s.nas_ip_address::text AS nas_ip_address, s.input_octets, s.output_octets,
+               s.start_time, s.stop_time, s.is_active, s.terminate_cause,
+               s.updated_at, d.name AS device_name,
+               MAX(ar.received_at) AS last_accounting_at,
+               COUNT(ar.id)::int AS accounting_updates
+        FROM sessions s
+        LEFT JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+        LEFT JOIN accounting_records ar ON ar.session_id = s.session_id AND ar.tenant_id = s.tenant_id
+        WHERE s.customer_id = $1 AND s.tenant_id = $2
+        GROUP BY s.id, d.name
+        ORDER BY s.start_time DESC
+        LIMIT $3
+      `, [req.params.id, req.tenant.id, limit]),
+      pool.query(`
+        SELECT COUNT(*)::int AS total_sessions,
+               COUNT(*) FILTER (WHERE is_active = true)::int AS active_sessions,
+               COALESCE(SUM(input_octets), 0)::bigint AS total_upload_bytes,
+               COALESCE(SUM(output_octets), 0)::bigint AS total_download_bytes
+        FROM sessions
+        WHERE customer_id = $1 AND tenant_id = $2
+      `, [req.params.id, req.tenant.id])
+    ]);
+    res.json({ customer: customer.rows[0], sessions: sessions.rows, totals: totals.rows[0] });
+  } catch (err) {
+    console.error('Customer activity lookup failed:', err);
+    res.status(500).json({ error: 'Failed to fetch customer activity' });
+  }
+});
+
 app.post('/api/customers', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
   try {
     const { username, password, email, phone, plan_id, mac_address } = req.body;
@@ -461,11 +556,13 @@ app.post('/api/customers', authenticateToken, requireRole('admin', 'operator'), 
 app.patch('/api/customers/:id', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
   try {
     const { status, plan_id, credit_balance, mac_address, expiry_date, grace_period_days, simultaneous_sessions, static_ip } = req.body;
+    if (status !== undefined) {
+      return res.status(400).json({ error: 'Use POST /api/customers/:id/access for audited block/unblock operations' });
+    }
     const updates = [];
     const values = [];
     let idx = 1;
 
-    if (status !== undefined) { updates.push(`status = $${idx++}`); values.push(status); }
     if (plan_id !== undefined) { updates.push(`plan_id = $${idx++}`); values.push(plan_id); }
     if (credit_balance !== undefined) { updates.push(`credit_balance = $${idx++}`); values.push(credit_balance); }
     if (mac_address !== undefined) { updates.push(`mac_address = $${idx++}`); values.push(mac_address); }
@@ -490,6 +587,125 @@ app.patch('/api/customers/:id', authenticateToken, requireRole('admin', 'operato
     console.error(err);
     res.status(500).json({ error: 'Failed to update customer' });
   }
+});
+
+app.post('/api/customers/:id/access', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid customer ID' });
+  const validation = validateCustomerAccessInput(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+
+  const { blocked, reason } = validation.value;
+  const client = await pool.connect();
+  let customer;
+  let activeSessions = [];
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query(
+      'SELECT id, username, status FROM customers WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+      [req.params.id, req.tenant.id]
+    );
+    if (!locked.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Customer not found' });
+    }
+
+    const oldStatus = locked.rows[0].status;
+    if (!['active', 'suspended'].includes(oldStatus)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Expired or inactive accounts must be renewed/reactivated through the billing workflow' });
+    }
+    const nextStatus = blocked ? 'suspended' : 'active';
+    const updated = await client.query(`
+      UPDATE customers SET status = $1, updated_at = NOW()
+      WHERE id = $2 AND tenant_id = $3
+      RETURNING id, username, status, mac_address, simultaneous_sessions, updated_at
+    `, [nextStatus, req.params.id, req.tenant.id]);
+    customer = updated.rows[0];
+
+    if (blocked) {
+      const result = await client.query(`
+        SELECT s.id, s.session_id, s.calling_station_id, s.framed_ip_address::text AS framed_ip_address,
+               d.ip_address::text AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
+               c.username
+        FROM sessions s
+        JOIN customers c ON c.id = s.customer_id AND c.tenant_id = s.tenant_id
+        JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+        WHERE s.customer_id = $1 AND s.tenant_id = $2 AND s.is_active = true
+        ORDER BY s.start_time ASC
+      `, [req.params.id, req.tenant.id]);
+      activeSessions = result.rows;
+    }
+
+    await client.query(`
+      INSERT INTO audit_log
+        (actor_type, actor_id, actor_username, action, entity_type, entity_id, tenant_id, old_values, new_values)
+      VALUES ('admin', $1, $2, $3, 'customer', $4, $5, $6::jsonb, $7::jsonb)
+    `, [
+      req.user.id, req.user.username || null, blocked ? 'customer_blocked' : 'customer_unblocked',
+      req.params.id, req.tenant.id,
+      JSON.stringify({ status: oldStatus }),
+      JSON.stringify({ status: nextStatus, reason: reason || null, disconnectAttemptsPending: activeSessions.length })
+    ]);
+    await client.query('COMMIT');
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Customer access update failed:', err);
+    return res.status(500).json({ error: 'Failed to update customer access' });
+  } finally {
+    client.release();
+  }
+
+  let disconnected = 0;
+  let failed = 0;
+  for (const session of activeSessions) {
+    let success = false;
+    let errorMessage = null;
+    try {
+      success = await sendDisconnectRequest({
+        nas_ip: session.nas_ip,
+        session_id: session.session_id,
+        calling_station_id: session.calling_station_id,
+        username: session.username,
+        radius_secret: decryptSecret(session.radius_secret)
+      });
+      if (!success) errorMessage = 'NAS did not acknowledge the Disconnect-Request';
+    } catch (err) {
+      errorMessage = String(err.message || err).slice(0, 500);
+    }
+
+    try {
+      await pool.query(`
+        INSERT INTO coa_requests
+          (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
+        VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
+      `, [req.params.id, session.device_id, session.session_id, success, errorMessage, req.tenant.id]);
+      if (success) {
+        await pool.query(`
+          UPDATE sessions
+          SET is_active = false, stop_time = COALESCE(stop_time, NOW()),
+              terminate_cause = 'Admin-Reset', updated_at = NOW()
+          WHERE id = $1 AND customer_id = $2 AND tenant_id = $3 AND is_active = true
+        `, [session.id, req.params.id, req.tenant.id]);
+      }
+    } catch (err) {
+      console.error('Could not persist customer disconnect result:', err);
+      success = false;
+      errorMessage = 'Disconnect result could not be recorded; check the live session before retrying';
+    }
+    if (success) disconnected++;
+    else failed++;
+  }
+
+  res.json({
+    customer,
+    blocked,
+    sessionsAttempted: activeSessions.length,
+    sessionsDisconnected: disconnected,
+    sessionsFailed: failed,
+    message: blocked
+      ? (failed ? 'Customer blocked; some live sessions still need manual verification' : 'Customer blocked')
+      : 'Customer access restored; they must reconnect'
+  });
 });
 
 // ===========================================================================
@@ -1000,6 +1216,91 @@ app.get('/api/devices/:id/unadopt-script', authenticateToken, requireRole('admin
 // ===========================================================================
 // SESSIONS
 // ===========================================================================
+app.get('/api/network/connected-users', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const search = String(req.query.search || '').trim().slice(0, 80);
+    const result = await pool.query(`
+      SELECT s.id, s.session_id, s.customer_id, c.username, c.status AS customer_status,
+             s.calling_station_id AS mac_address, s.framed_ip_address::text AS ip_address,
+             d.id AS device_id, d.name AS device_name, s.start_time, s.updated_at AS last_seen,
+             s.input_octets, s.output_octets, s.terminate_cause
+      FROM sessions s
+      JOIN customers c ON c.id = s.customer_id AND c.tenant_id = s.tenant_id
+      JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+      WHERE s.tenant_id = $1 AND s.is_active = true
+        AND ($2 = '' OR c.username ILIKE '%' || $2 || '%'
+             OR COALESCE(s.calling_station_id, '') ILIKE '%' || $2 || '%'
+             OR COALESCE(s.framed_ip_address::text, '') ILIKE '%' || $2 || '%'
+             OR d.name ILIKE '%' || $2 || '%')
+      ORDER BY s.updated_at DESC
+      LIMIT 500
+    `, [req.tenant.id, search]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('Connected user lookup failed:', err);
+    res.status(500).json({ error: 'Failed to fetch connected users' });
+  }
+});
+
+app.post('/api/sessions/:id/disconnect', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid session ID' });
+  try {
+    const result = await pool.query(`
+      SELECT s.id, s.session_id, s.customer_id, s.calling_station_id,
+             d.ip_address::text AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
+             c.username
+      FROM sessions s
+      JOIN customers c ON c.id = s.customer_id AND c.tenant_id = s.tenant_id
+      JOIN mikrotik_devices d ON d.id = s.device_id AND d.tenant_id = s.tenant_id
+      WHERE s.id = $1 AND s.tenant_id = $2 AND s.is_active = true
+    `, [req.params.id, req.tenant.id]);
+    if (!result.rows.length) return res.status(404).json({ error: 'Active session not found' });
+    const session = result.rows[0];
+
+    let success = false;
+    let errorMessage = null;
+    try {
+      success = await sendDisconnectRequest({
+        nas_ip: session.nas_ip,
+        session_id: session.session_id,
+        calling_station_id: session.calling_station_id,
+        username: session.username,
+        radius_secret: decryptSecret(session.radius_secret)
+      });
+      if (!success) errorMessage = 'NAS did not acknowledge the Disconnect-Request';
+    } catch (err) {
+      errorMessage = String(err.message || err).slice(0, 500);
+    }
+
+    await pool.query(`
+      INSERT INTO coa_requests (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
+      VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
+    `, [session.customer_id, session.device_id, session.session_id, success, errorMessage, req.tenant.id]);
+
+    if (success) {
+      await pool.query(`
+        UPDATE sessions
+        SET is_active = false, stop_time = COALESCE(stop_time, NOW()),
+            terminate_cause = 'Admin-Reset', updated_at = NOW()
+        WHERE id = $1 AND tenant_id = $2 AND is_active = true
+      `, [session.id, req.tenant.id]);
+      await pool.query(`
+        INSERT INTO audit_log (actor_type, actor_id, actor_username, action, entity_type, entity_id, tenant_id, new_values)
+        VALUES ('admin', $1, $2, 'session_disconnected', 'session', $3, $4, $5::jsonb)
+      `, [req.user.id, req.user.username || null, session.id, req.tenant.id,
+        JSON.stringify({ customerId: session.customer_id, sessionId: session.session_id })]);
+    }
+    res.json({
+      success,
+      sessionId: session.id,
+      message: success ? 'Disconnect acknowledged by router' : 'Disconnect was not acknowledged; session remains active'
+    });
+  } catch (err) {
+    console.error('Session disconnect failed:', err);
+    res.status(500).json({ error: 'Failed to disconnect session' });
+  }
+});
+
 app.get('/api/sessions', authenticateToken, requireStaff, async (req, res) => {
   try {
     const { active } = req.query;
@@ -1051,59 +1352,109 @@ app.get('/api/invoices', authenticateToken, requireStaff, async (req, res) => {
 // Create a payment intent / checkout session for an invoice
 app.post('/api/payments/create', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
   try {
-    const { invoiceId, amount, successUrl, cancelUrl, description } = req.body;
+    const { invoiceId, amount, successUrl, cancelUrl, description } = req.body || {};
+    if (!invoiceId) return res.status(400).json({ error: 'invoiceId is required' });
 
-    if (!invoiceId || amount === undefined) {
-      return res.status(400).json({ error: 'invoiceId and amount are required' });
-    }
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return res.status(400).json({ error: 'amount must be a positive number' });
-    }
-
-    // Verify invoice exists in THIS tenant and is unpaid
+    // Invoice data, not browser input, is authoritative for the checkout amount.
     const invoiceResult = await pool.query(
       'SELECT i.*, c.id AS customer_id FROM invoices i JOIN customers c ON i.customer_id = c.id WHERE i.id = $1 AND i.tenant_id = $2',
       [invoiceId, req.tenant.id]
     );
-    if (invoiceResult.rows.length === 0) {
-      return res.status(404).json({ error: 'Invoice not found' });
-    }
+    if (invoiceResult.rows.length === 0) return res.status(404).json({ error: 'Invoice not found' });
     const invoice = invoiceResult.rows[0];
-    if (invoice.status === 'paid') {
-      return res.status(409).json({ error: 'Invoice already paid' });
+    if (invoice.status === 'paid' || invoice.status === 'void') {
+      return res.status(409).json({ error: invoice.status === 'paid' ? 'Invoice already paid' : 'Invoice is void' });
     }
 
-    const idempotencyKey = `inv_${invoiceId}_${uuidv4()}`;
+    const totals = await pool.query(
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND tenant_id = $2 AND status = 'completed'",
+      [invoiceId, req.tenant.id]
+    );
+    const paid = Number(totals.rows[0].paid || 0);
+    const invoiceTotal = Number(invoice.amount);
+    const outstanding = Number((invoiceTotal - paid).toFixed(2));
+    if (!Number.isFinite(invoiceTotal) || invoiceTotal <= 0 || outstanding <= 0) {
+      return res.status(409).json({ error: 'Invoice has no outstanding balance' });
+    }
 
-    const payment = await paymentGateway.createPayment({
-      amount: numericAmount,
+    // Keep backwards compatibility with clients sending amount, but reject
+    // any attempt to underpay/overpay by changing the browser payload.
+    if (amount !== undefined) {
+      const requestedAmount = Number(amount);
+      if (!Number.isFinite(requestedAmount) || Number(requestedAmount.toFixed(2)) !== outstanding) {
+        return res.status(400).json({ error: 'Payment amount does not match the invoice balance' });
+      }
+    }
+
+    const invoiceCurrency = String(invoice.currency || PAYMENT_CURRENCY).toUpperCase();
+    const activeGateway = await resolvePaymentGateway();
+    if (invoiceCurrency !== String(activeGateway.currency || PAYMENT_CURRENCY).toUpperCase()) {
+      return res.status(409).json({ error: 'The active payment gateway is not configured for this invoice currency' });
+    }
+
+    // Stable key for the invoice balance: concurrent/retried requests resolve
+    // to the same provider checkout rather than creating multiple charges.
+    const amountUnits = activeGateway.toSmallestUnit(outstanding, invoiceCurrency);
+    const idempotencyKey = `inv_${invoiceId}_${invoiceCurrency}_${amountUnits}`;
+    const fallbackOrigin = new URL(BASE_URL).origin;
+    const allowedReturnOrigins = new Set([fallbackOrigin]);
+    for (const origin of ALLOWED_ORIGINS) {
+      try { allowedReturnOrigins.add(new URL(origin).origin); } catch (_) { /* invalid CORS entry is not a payment return origin */ }
+    }
+    const safeReturnBase = (candidate) => {
+      if (!candidate) return fallbackOrigin;
+      let parsed;
+      try { parsed = new URL(candidate, fallbackOrigin); }
+      catch (_) { throw Object.assign(new Error('Invalid checkout return URL'), { status: 400 }); }
+      if (!allowedReturnOrigins.has(parsed.origin)) {
+        throw Object.assign(new Error('Checkout return URL origin is not allowlisted'), { status: 400 });
+      }
+      return parsed.origin;
+    };
+    const payment = await activeGateway.createPayment({
+      amount: outstanding,
       customerId: invoice.customer_id,
       invoiceId,
       idempotencyKey,
       metadata: {
-        successUrl,
-        cancelUrl,
+        successUrl: safeReturnBase(successUrl),
+        cancelUrl: safeReturnBase(cancelUrl),
         description: description || `Payment for invoice ${invoiceId}`
       }
     });
 
-    // Store pending payment record
     await pool.query(`
-      INSERT INTO payments (invoice_id, customer_id, amount, currency, method, provider, intent_id, idempotency_key, status, tenant_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9)
-    `, [invoiceId, invoice.customer_id, numericAmount, PAYMENT_CURRENCY, payment.provider, payment.provider, payment.intentId, idempotencyKey, req.tenant.id]);
+      INSERT INTO payments
+        (invoice_id, customer_id, amount, currency, method, provider, intent_id, idempotency_key, status, tenant_id)
+      VALUES ($1, $2, $3, $4, 'card', $5, $6, $7, 'pending', $8)
+      ON CONFLICT (idempotency_key) DO NOTHING
+    `, [invoiceId, invoice.customer_id, outstanding, invoiceCurrency, payment.provider, payment.intentId, idempotencyKey, req.tenant.id]);
+
+    const stored = await pool.query(
+      'SELECT invoice_id, customer_id, amount, currency, provider, intent_id, status, tenant_id FROM payments WHERE idempotency_key = $1',
+      [idempotencyKey]
+    );
+    const attempt = stored.rows[0];
+    if (!attempt || String(attempt.invoice_id) !== String(invoiceId) ||
+        String(attempt.customer_id) !== String(invoice.customer_id) ||
+        String(attempt.tenant_id) !== String(req.tenant.id) ||
+        Number(attempt.amount).toFixed(2) !== outstanding.toFixed(2) ||
+        String(attempt.currency).toUpperCase() !== invoiceCurrency ||
+        attempt.provider !== payment.provider || attempt.intent_id !== payment.intentId) {
+      return res.status(409).json({ error: 'A conflicting payment attempt already exists for this invoice balance' });
+    }
 
     res.json({
       paymentId: payment.intentId,
       checkoutUrl: payment.checkoutUrl,
-      amount: payment.amount,
-      currency: payment.currency,
+      amount: outstanding,
+      currency: invoiceCurrency,
       provider: payment.provider,
       idempotencyKey
     });
   } catch (err) {
-    console.error(err);
+    if (err.status === 400) return res.status(400).json({ error: err.message });
+    console.error('Payment checkout failed:', err.message);
     res.status(500).json({ error: 'Failed to create payment' });
   }
 });
@@ -1118,15 +1469,15 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
       return res.status(400).json({ error: 'invoiceId, amount, method required' });
     }
     const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return res.status(400).json({ error: 'amount must be a positive number' });
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0 || Number(numericAmount.toFixed(2)) !== numericAmount) {
+      return res.status(400).json({ error: 'amount must be positive and contain no more than two decimal places' });
     }
 
     await client.query('BEGIN');
 
     // Invoice must exist in this tenant; lock it while we record the payment
     const invoiceResult = await client.query(
-      'SELECT id, customer_id, amount, status FROM invoices WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
+      'SELECT id, customer_id, amount, currency, status FROM invoices WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
       [invoiceId, req.tenant.id]
     );
     if (invoiceResult.rows.length === 0) {
@@ -1134,9 +1485,25 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
       return res.status(404).json({ error: 'Invoice not found' });
     }
     const invoice = invoiceResult.rows[0];
-    if (invoice.status === 'paid') {
+    if (invoice.status === 'paid' || invoice.status === 'void') {
       await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'Invoice already paid' });
+      return res.status(409).json({ error: invoice.status === 'paid' ? 'Invoice already paid' : 'Invoice is void' });
+    }
+
+    const invoiceCurrency = String(invoice.currency || PAYMENT_CURRENCY).toUpperCase();
+    const paymentCurrency = String(currency || invoiceCurrency).toUpperCase();
+    if (paymentCurrency !== invoiceCurrency) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Payment currency must match the invoice currency' });
+    }
+    const priorTotals = await client.query(
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND tenant_id = $2 AND status = 'completed'",
+      [invoiceId, req.tenant.id]
+    );
+    const outstanding = Number((Number(invoice.amount) - Number(priorTotals.rows[0].paid || 0)).toFixed(2));
+    if (outstanding <= 0 || numericAmount > outstanding) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Payment amount exceeds the outstanding invoice balance' });
     }
 
     // A supplied reference doubles as the idempotency key (UNIQUE): replaying
@@ -1149,7 +1516,7 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
         INSERT INTO payments (invoice_id, customer_id, amount, currency, method, provider, reference, idempotency_key, status, tenant_id)
         VALUES ($1, $2, $3, $4, $5, 'manual', $6, $7, 'completed', $8)
         RETURNING *
-      `, [invoiceId, invoice.customer_id, numericAmount, currency || PAYMENT_CURRENCY, method, reference || null, idempotencyKey, req.tenant.id]);
+      `, [invoiceId, invoice.customer_id, numericAmount, invoiceCurrency, method, reference || null, idempotencyKey, req.tenant.id]);
       payment = result.rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
@@ -1160,15 +1527,15 @@ app.post('/api/payments/manual', authenticateToken, requireRole('admin', 'operat
     // Mark paid once completed payments cover the invoice total (supports
     // partial payments), then activate the customer.
     const totals = await client.query(
-      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND status = 'completed'",
-      [invoiceId]
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE invoice_id = $1 AND tenant_id = $2 AND status = 'completed'",
+      [invoiceId, req.tenant.id]
     );
     const paidTotal = parseFloat(totals.rows[0].paid);
     const fullyPaid = paidTotal >= parseFloat(invoice.amount);
 
     if (fullyPaid) {
-      await client.query("UPDATE invoices SET status = 'paid', paid_date = NOW() WHERE id = $1", [invoiceId]);
-      await client.query("UPDATE customers SET status = 'active', updated_at = NOW() WHERE id = $1", [invoice.customer_id]);
+      await client.query("UPDATE invoices SET status = 'paid', paid_date = NOW() WHERE id = $1 AND tenant_id = $2", [invoiceId, req.tenant.id]);
+      await client.query("UPDATE customers SET status = 'active', updated_at = NOW() WHERE id = $1 AND tenant_id = $2", [invoice.customer_id, req.tenant.id]);
     }
 
     await client.query('COMMIT');
@@ -1219,159 +1586,97 @@ app.get('/api/payments', authenticateToken, requireStaff, async (req, res) => {
 // Shared helper: complete a payment from a verified webhook event.
 // Derives tenant from the invoice, records the payment idempotently,
 // marks the invoice paid and activates the customer — in one transaction.
-async function completeWebhookPayment({ provider, invoiceId, customerId, amount, currency, intentId }) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
 
-    const invoiceResult = await client.query(
-      'SELECT id, customer_id, tenant_id, amount, status FROM invoices WHERE id = $1 FOR UPDATE',
-      [invoiceId]
-    );
-    if (invoiceResult.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return { ok: false, reason: 'Invoice not found' };
-    }
-    const invoice = invoiceResult.rows[0];
-
-    // Don't trust webhook metadata blindly: the payment must reference the
-    // invoice's own customer.
-    if (String(invoice.customer_id) !== String(customerId)) {
-      await client.query('ROLLBACK');
-      return { ok: false, reason: 'Customer does not match invoice' };
-    }
-
-    const existingPayment = await client.query('SELECT id FROM payments WHERE intent_id = $1', [intentId]);
-    if (existingPayment.rows.length === 0) {
-      await client.query(`
-        INSERT INTO payments (invoice_id, customer_id, amount, currency, method, provider, intent_id, idempotency_key, status, tenant_id)
-        VALUES ($1, $2, $3, $4, 'card', $5, $6, $7, 'completed', $8)
-      `, [invoiceId, customerId, amount, currency, provider, intentId, `${provider}_${intentId}`, invoice.tenant_id]);
-
-      await client.query(
-        "UPDATE invoices SET status = 'paid', paid_date = NOW() WHERE id = $1 AND status != 'paid'",
-        [invoiceId]
-      );
-      await client.query(
-        "UPDATE customers SET status = 'active', updated_at = NOW() WHERE id = $1",
-        [customerId]
-      );
-    }
-
-    await client.query('COMMIT');
-    return { ok: true, duplicate: existingPayment.rows.length > 0 };
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
-  }
-}
-
-if (PAYMENT_PROVIDER === 'stripe') {
-  app.post('/api/webhooks/stripe', async (req, res) => {
+app.post('/api/webhooks/stripe', async (req, res) => {
+    let eventId = null;
     try {
+      const activeGateway = await resolvePaymentGateway();
+      if (!(activeGateway instanceof StripeGateway)) return res.status(503).json({ error: 'Stripe payments are not enabled' });
       const signature = req.headers['stripe-signature'];
-      if (!signature) {
-        return res.status(400).json({ error: 'Missing Stripe signature' });
-      }
-      if (!req.rawBody) {
-        return res.status(400).json({ error: 'Missing raw request body' });
-      }
+      if (!signature) return res.status(400).json({ error: 'Missing Stripe signature' });
+      if (!req.rawBody) return res.status(400).json({ error: 'Missing raw request body' });
 
       let event;
       try {
-        event = paymentGateway.verifyWebhook({ rawBody: req.rawBody, signature });
+        event = activeGateway.verifyWebhook({ rawBody: req.rawBody, signature });
       } catch (err) {
-        console.error('❌ Webhook verification failed:', err.message);
+        console.error('Webhook verification failed:', err.message);
         return res.status(400).json({ error: 'Invalid signature' });
       }
 
-      const { id: eventId, type, data } = event;
+      eventId = event.id;
+      const { type, data } = event;
+      if (!eventId) return res.status(400).json({ error: 'Webhook event ID is required' });
 
-      // Idempotency: UNIQUE(provider, event_id) makes concurrent replays safe
-      try {
-        await pool.query(
-          'INSERT INTO webhook_events (provider, event_id, event_type, processed) VALUES ($1, $2, $3, false)',
-          ['stripe', eventId, type]
-        );
-      } catch (err) {
-        if (err.code === '23505') return res.json({ received: true, duplicate: true });
-        throw err;
-      }
+      const delivery = await beginWebhookDelivery(pool, { provider: 'stripe', eventId, eventType: type });
+      if (delivery.duplicate) return res.json({ received: true, duplicate: true });
 
       if (type === 'checkout.session.completed') {
-        const session = data; // verifyWebhook returns event.data.object
-        const customerId = session.metadata?.customerId;
-        const invoiceId = session.metadata?.invoiceId;
-        const amount = session.amount_total
-          ? paymentGateway.fromSmallestUnit(session.amount_total, session.currency || PAYMENT_CURRENCY)
-          : 0;
-
-        if (customerId && invoiceId) {
-          const result = await completeWebhookPayment({
-            provider: 'stripe', invoiceId, customerId, amount,
-            currency: (session.currency || PAYMENT_CURRENCY).toUpperCase(),
-            intentId: session.id
-          });
-          if (result.ok && !result.duplicate) {
-            console.log(`✅ Payment activated customer ${customerId} for invoice ${invoiceId}`);
-          }
+        const session = data;
+        const customerId = session.metadata && session.metadata.customerId;
+        const invoiceId = session.metadata && session.metadata.invoiceId;
+        if (!customerId || !invoiceId || !session.id || session.amount_total === undefined) {
+          throw new Error('Completed checkout is missing required payment metadata');
+        }
+        if (session.payment_status !== 'paid') {
+          throw new Error('Checkout session is not confirmed as paid by the provider');
+        }
+        const currency = String(session.currency || PAYMENT_CURRENCY).toUpperCase();
+        const amount = activeGateway.fromSmallestUnit(session.amount_total, currency);
+        const result = await completeWebhookPayment(pool, {
+          provider: 'stripe', invoiceId, customerId, amount, currency, intentId: session.id
+        });
+        if (!result.ok) throw new Error(result.reason || 'Payment settlement validation failed');
+        if (!result.duplicate) {
+          console.log(`Payment confirmed for invoice ${invoiceId}; invoice paid: ${result.invoicePaid}`);
         }
       }
 
-      await pool.query(
-        'UPDATE webhook_events SET processed = true, processed_at = NOW(), response_status = 200 WHERE provider = $1 AND event_id = $2',
-        ['stripe', eventId]
-      );
+      await markWebhookProcessed(pool, { provider: 'stripe', eventId });
       res.json({ received: true });
     } catch (err) {
-      console.error('❌ Webhook handler error:', err.message);
-      res.status(500).json({ error: 'Webhook handler failed' });
+      console.error('Stripe webhook processing failed:', err.message);
+      await markWebhookFailed(pool, { provider: 'stripe', eventId }).catch(() => {});
+      res.status(500).json({ error: 'Webhook processing failed; provider may retry' });
     }
   });
-}
 
 // Mock webhook: development only. NEVER registered in production or when a
 // real payment provider is configured — it completes payments without proof.
-if (PAYMENT_PROVIDER === 'mock' && process.env.NODE_ENV !== 'production') {
+if (process.env.NODE_ENV !== 'production') {
   app.post('/api/webhooks/mock', async (req, res) => {
+    let eventId = null;
     try {
+      const activeGateway = await resolvePaymentGateway();
+      if (!(activeGateway instanceof MockGateway)) return res.status(404).json({ error: 'Mock webhook is disabled' });
       const { type, data } = req.body || {};
-      if (!data || !data.id) {
-        return res.status(400).json({ error: 'data.id required' });
-      }
-      const eventId = data.id;
+      if (!data || !data.id) return res.status(400).json({ error: 'data.id required' });
+      eventId = String(data.eventId || data.id);
 
-      try {
-        await pool.query(
-          'INSERT INTO webhook_events (provider, event_id, event_type, processed) VALUES ($1, $2, $3, false)',
-          ['mock', eventId, type]
-        );
-      } catch (err) {
-        if (err.code === '23505') return res.json({ received: true, duplicate: true });
-        throw err;
-      }
+      const delivery = await beginWebhookDelivery(pool, { provider: 'mock', eventId, eventType: type });
+      if (delivery.duplicate) return res.json({ received: true, duplicate: true });
 
-      if (type === 'checkout.session.completed' && data.metadata) {
-        await completeWebhookPayment({
+      if (type === 'checkout.session.completed') {
+        if (!data.metadata || !data.metadata.invoiceId || !data.metadata.customerId) {
+          throw new Error('Completed mock checkout is missing payment metadata');
+        }
+        const result = await completeWebhookPayment({
           provider: 'mock',
           invoiceId: data.metadata.invoiceId,
           customerId: data.metadata.customerId,
-          amount: data.amount || 0,
-          currency: PAYMENT_CURRENCY,
+          amount: data.amount,
+          currency: String(data.currency || PAYMENT_CURRENCY).toUpperCase(),
           intentId: data.id
         });
+        if (!result.ok) throw new Error(result.reason || 'Mock payment settlement failed');
       }
 
-      await pool.query(
-        'UPDATE webhook_events SET processed = true, processed_at = NOW() WHERE provider = $1 AND event_id = $2',
-        ['mock', eventId]
-      );
+      await markWebhookProcessed(pool, { provider: 'mock', eventId });
       res.json({ received: true });
     } catch (err) {
-      console.error('❌ Mock webhook error:', err.message);
-      res.status(500).json({ error: 'Mock webhook failed' });
+      console.error('Mock webhook processing failed:', err.message);
+      await markWebhookFailed(pool, { provider: 'mock', eventId }).catch(() => {});
+      res.status(500).json({ error: 'Webhook processing failed; retry is safe' });
     }
   });
 }
@@ -1390,80 +1695,182 @@ function generateVoucherCode(len = 10) {
 }
 
 // Generate a batch of vouchers
+const { validateVoucherBatchInput } = require('./lib/voucher-management');
+
 app.post('/api/vouchers/generate', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  const validation = validateVoucherBatchInput(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  const { count, maxUses, amountPaid, expiresInDays, planId, batchId, currency } = validation.value;
+
+  const client = await pool.connect();
   try {
-    const { count, planId, amountPaid, currency, expiresInDays, batchId, maxUses = 1 } = req.body;
-
-    if (!count || count < 1 || count > 1000) {
-      return res.status(400).json({ error: 'count must be between 1 and 1000' });
-    }
-    if (!planId) {
-      return res.status(400).json({ error: 'planId required' });
-    }
-
-    // Verify plan exists in this tenant
-    const planResult = await pool.query('SELECT id, price, currency FROM plans WHERE id = $1 AND tenant_id = $2', [planId, req.tenant.id]);
-    if (planResult.rows.length === 0) {
+    const planResult = await client.query(
+      'SELECT id, price, currency FROM plans WHERE id = $1 AND tenant_id = $2',
+      [planId, req.tenant.id]
+    );
+    if (!planResult.rows.length) {
       return res.status(404).json({ error: 'Plan not found' });
     }
     const plan = planResult.rows[0];
-
-    const finalBatchId = batchId || `batch_${Date.now()}`;
-    const finalAmount = amountPaid !== undefined ? amountPaid : plan.price;
-    const finalCurrency = currency || plan.currency;
-    const expiresAt = expiresInDays ? new Date(Date.now() + expiresInDays * 86400000) : null;
-
+    const finalBatchId = batchId || `batch_${Date.now()}_${generateVoucherCode().slice(-6)}`;
+    const finalAmount = amountPaid === null ? Number(plan.price) : amountPaid;
+    const finalCurrency = currency || String(plan.currency || 'USD').toUpperCase();
+    const expiresAt = expiresInDays === null ? null : new Date(Date.now() + expiresInDays * 86400000);
     const vouchers = [];
+
+    await client.query('BEGIN');
     for (let i = 0; i < count; i++) {
       let inserted = null;
-      // Rely on the UNIQUE(code) constraint; retry a few times on collision
       for (let attempts = 0; attempts < 10 && !inserted; attempts++) {
         const code = generateVoucherCode();
-        try {
-          const insert = await pool.query(`
-            INSERT INTO vouchers (code, plan_id, amount_paid, currency, expires_at, max_uses, batch_id, created_by, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            RETURNING id, code, plan_id, amount_paid, currency, status, expires_at, max_uses, batch_id, created_at
-          `, [code, planId, finalAmount, finalCurrency, expiresAt, maxUses, finalBatchId, req.user.id, req.tenant.id]);
-          inserted = insert.rows[0];
-        } catch (err) {
-          if (err.code !== '23505') throw err; // unique violation => retry
-        }
+        const result = await client.query(`
+          INSERT INTO vouchers
+            (code, plan_id, amount_paid, currency, expires_at, max_uses, batch_id, created_by, tenant_id)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          ON CONFLICT (code) DO NOTHING
+          RETURNING id, code, plan_id, amount_paid, currency, status, expires_at, max_uses, batch_id, created_at
+        `, [code, planId, finalAmount, finalCurrency, expiresAt, maxUses, finalBatchId, req.user.id, req.tenant.id]);
+        inserted = result.rows[0] || null;
       }
-      if (!inserted) throw new Error('Failed to generate unique voucher code');
+      if (!inserted) throw new Error('Could not generate a unique voucher code after several attempts');
       vouchers.push(inserted);
     }
-
-    res.status(201).json({
-      batchId: finalBatchId,
-      count: vouchers.length,
-      vouchers
-    });
+    await client.query('COMMIT');
+    return res.status(201).json({ batchId: finalBatchId, count: vouchers.length, vouchers });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Voucher generation failed' });
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Voucher batch generation failed:', err);
+    return res.status(500).json({ error: 'Voucher generation failed; no partial batch was saved' });
+  } finally {
+    client.release();
+  }
+});
+
+// Voucher batch summaries and safe bulk lifecycle actions.
+app.get('/api/vouchers/batches', authenticateToken, requireStaff, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT v.batch_id,
+             COUNT(*)::int AS total_count,
+             COUNT(*) FILTER (WHERE v.status = 'unused')::int AS unused_count,
+             COUNT(*) FILTER (WHERE v.status = 'disabled')::int AS disabled_count,
+             COUNT(*) FILTER (WHERE v.status = 'redeemed')::int AS redeemed_count,
+             COUNT(*) FILTER (WHERE v.status = 'expired')::int AS expired_count,
+             COALESCE(SUM(v.amount_paid), 0)::numeric(14,2) AS face_value_total,
+             MIN(v.created_at) AS created_at,
+             MAX(v.created_at) AS latest_created_at,
+             CASE WHEN COUNT(DISTINCT p.name) = 1 THEN MAX(p.name) ELSE 'Mixed plans' END AS plan_name,
+             CASE WHEN COUNT(DISTINCT v.currency) = 1 THEN MAX(v.currency) ELSE 'MIX' END AS currency
+      FROM vouchers v
+      LEFT JOIN plans p ON p.id = v.plan_id AND p.tenant_id = v.tenant_id
+      WHERE v.tenant_id = $1
+      GROUP BY v.batch_id
+      ORDER BY MAX(v.created_at) DESC
+      LIMIT 500
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('List voucher batches failed:', err);
+    res.status(500).json({ error: 'Failed to fetch voucher batches' });
+  }
+});
+
+app.post('/api/vouchers/batches/:batchId/action', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  const batchId = String(req.params.batchId || '').trim();
+  const action = String((req.body || {}).action || '').trim().toLowerCase();
+  if (!batchId || batchId.length > 100) return res.status(400).json({ error: 'Invalid batch ID' });
+  if (!['disable', 'enable', 'expire'].includes(action)) {
+    return res.status(400).json({ error: 'Action must be disable, enable or expire' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query(
+      'SELECT id FROM vouchers WHERE tenant_id = $1 AND batch_id = $2 FOR UPDATE',
+      [req.tenant.id, batchId]
+    );
+    if (!locked.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Voucher batch not found' });
+    }
+
+    let result;
+    if (action === 'disable') {
+      result = await client.query(`
+        UPDATE vouchers
+        SET status = 'disabled', disabled_at = NOW(), disabled_by = $3
+        WHERE tenant_id = $1 AND batch_id = $2 AND status = 'unused'
+        RETURNING id
+      `, [req.tenant.id, batchId, req.user.id]);
+    } else if (action === 'enable') {
+      await client.query(`
+        UPDATE vouchers SET status = 'expired'
+        WHERE tenant_id = $1 AND batch_id = $2 AND status = 'disabled'
+          AND expires_at IS NOT NULL AND expires_at <= NOW()
+      `, [req.tenant.id, batchId]);
+      result = await client.query(`
+        UPDATE vouchers
+        SET status = 'unused', disabled_at = NULL, disabled_by = NULL
+        WHERE tenant_id = $1 AND batch_id = $2 AND status = 'disabled'
+          AND (expires_at IS NULL OR expires_at > NOW())
+        RETURNING id
+      `, [req.tenant.id, batchId]);
+    } else {
+      result = await client.query(`
+        UPDATE vouchers
+        SET status = 'expired', disabled_at = COALESCE(disabled_at, NOW())
+        WHERE tenant_id = $1 AND batch_id = $2 AND status IN ('unused', 'disabled')
+        RETURNING id
+      `, [req.tenant.id, batchId]);
+    }
+
+    await client.query(`
+      INSERT INTO audit_log
+        (actor_type, actor_id, actor_username, action, entity_type, tenant_id, new_values)
+      VALUES ('admin', $1, $2, $3, 'voucher_batch', $4, $5::jsonb)
+    `, [
+      req.user.id, req.user.username || null, 'voucher_batch_' + action,
+      req.tenant.id, JSON.stringify({ batchId, affectedCount: result.rowCount })
+    ]);
+    await client.query('COMMIT');
+    return res.json({ batchId, action, affectedCount: result.rowCount });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Voucher batch action failed:', err);
+    return res.status(500).json({ error: 'Voucher batch action failed' });
+  } finally {
+    client.release();
   }
 });
 
 // List vouchers
 app.get('/api/vouchers', authenticateToken, requireStaff, async (req, res) => {
   try {
-    const { status, batchId, planId } = req.query;
+    const { status, batchId, planId, search } = req.query;
+    const allowedStatuses = new Set(['unused', 'disabled', 'redeemed', 'expired']);
+    if (status && !allowedStatuses.has(String(status))) {
+      return res.status(400).json({ error: 'Invalid voucher status filter' });
+    }
     let query = `
       SELECT v.*, p.name AS plan_name, p.speed_download_kbps, p.speed_upload_kbps,
              c.username AS redeemed_by_username
       FROM vouchers v
-      LEFT JOIN plans p ON v.plan_id = p.id
-      LEFT JOIN customers c ON v.redeemed_by = c.id
+      LEFT JOIN plans p ON v.plan_id = p.id AND p.tenant_id = v.tenant_id
+      LEFT JOIN customers c ON v.redeemed_by = c.id AND c.tenant_id = v.tenant_id
       WHERE v.tenant_id = $1
     `;
     const params = [req.tenant.id];
     const conditions = [];
-    if (status) { conditions.push(`v.status = $${params.length + 1}`); params.push(status); }
-    if (batchId) { conditions.push(`v.batch_id = $${params.length + 1}`); params.push(batchId); }
-    if (planId) { conditions.push(`v.plan_id = $${params.length + 1}`); params.push(planId); }
+    if (status) { conditions.push(`v.status = $${params.length + 1}`); params.push(String(status)); }
+    if (batchId) { conditions.push(`v.batch_id = $${params.length + 1}`); params.push(String(batchId).slice(0, 100)); }
+    if (planId) { conditions.push(`v.plan_id = $${params.length + 1}`); params.push(String(planId)); }
+    if (search) {
+      conditions.push(`(v.code ILIKE $${params.length + 1} OR COALESCE(v.batch_id, '') ILIKE $${params.length + 1} OR COALESCE(c.username, '') ILIKE $${params.length + 1})`);
+      params.push('%' + String(search).slice(0, 80) + '%');
+    }
     if (conditions.length > 0) query += ' AND ' + conditions.join(' AND ');
-    query += ' ORDER BY v.created_at DESC';
+    query += ' ORDER BY v.created_at DESC LIMIT 5000';
     const result = await pool.query(query, params);
     res.json(result.rows);
   } catch (err) {
@@ -2389,38 +2796,65 @@ app.get('/api/bandwidth/snapshots', authenticateToken, requireStaff, async (req,
 // COA / DISCONNECT CUSTOMER
 // ===========================================================================
 app.post('/api/customers/:id/disconnect', authenticateToken, requireRole('admin', 'operator'), async (req, res) => {
+  if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid customer ID' });
   try {
-    const customerId = req.params.id;
-
-    // Find active session (tenant-scoped via the customer row)
     const sessionResult = await pool.query(`
-      SELECT s.session_id, s.calling_station_id, s.framed_ip_address,
-             d.ip_address AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
-             c.username AS username
+      SELECT s.id, s.session_id, s.calling_station_id,
+             d.ip_address::text AS nas_ip, d.secret AS radius_secret, d.id AS device_id,
+             c.username
       FROM sessions s
-      JOIN mikrotik_devices d ON s.device_id = d.id
-      JOIN customers c ON s.customer_id = c.id
-      WHERE s.customer_id = $1 AND c.tenant_id = $2 AND s.is_active = true
-    `, [customerId, req.tenant.id]);
+      JOIN mikrotik_devices d ON s.device_id = d.id AND d.tenant_id = s.tenant_id
+      JOIN customers c ON s.customer_id = c.id AND c.tenant_id = s.tenant_id
+      WHERE s.customer_id = $1 AND s.tenant_id = $2 AND s.is_active = true
+      ORDER BY s.start_time ASC
+    `, [req.params.id, req.tenant.id]);
 
-    if (sessionResult.rows.length === 0) {
+    if (!sessionResult.rows.length) {
       return res.status(404).json({ error: 'No active session found' });
     }
 
-    const session = sessionResult.rows[0];
-    session.radius_secret = decryptSecret(session.radius_secret);
-    const success = await sendDisconnectRequest(session);
+    let disconnected = 0;
+    let failed = 0;
+    for (const session of sessionResult.rows) {
+      let success = false;
+      try {
+        success = await sendDisconnectRequest({
+          nas_ip: session.nas_ip,
+          session_id: session.session_id,
+          calling_station_id: session.calling_station_id,
+          username: session.username,
+          radius_secret: decryptSecret(session.radius_secret)
+        });
+      } catch (err) {
+        console.error('Disconnect request failed:', err.message);
+      }
 
-    // Record CoA request
-    await pool.query(`
-      INSERT INTO coa_requests (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
-      VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
-    `, [customerId, session.device_id, session.session_id, success, success ? null : 'Failed to send', req.tenant.id]);
+      await pool.query(`
+        INSERT INTO coa_requests (customer_id, device_id, session_id, coa_type, success, error_message, tenant_id)
+        VALUES ($1, $2, $3, 'Disconnect-Request', $4, $5, $6)
+      `, [req.params.id, session.device_id, session.session_id, success,
+        success ? null : 'NAS did not acknowledge the Disconnect-Request', req.tenant.id]);
 
-    // Mark session inactive
-    await pool.query('UPDATE sessions SET is_active = false, stop_time = NOW() WHERE session_id = $1', [session.session_id]);
+      if (success) {
+        await pool.query(`
+          UPDATE sessions
+          SET is_active = false, stop_time = COALESCE(stop_time, NOW()),
+              terminate_cause = 'Admin-Reset', updated_at = NOW()
+          WHERE id = $1 AND customer_id = $2 AND tenant_id = $3 AND is_active = true
+        `, [session.id, req.params.id, req.tenant.id]);
+        disconnected++;
+      } else {
+        failed++;
+      }
+    }
 
-    res.json({ success, message: success ? 'Disconnect sent' : 'Disconnect failed' });
+    res.json({
+      success: failed === 0,
+      sessionsAttempted: sessionResult.rows.length,
+      sessionsDisconnected: disconnected,
+      sessionsFailed: failed,
+      message: failed ? 'Some sessions did not acknowledge disconnect; they remain marked active' : 'All active sessions disconnected'
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Disconnect failed' });
@@ -2706,33 +3140,390 @@ app.get('/api/devices/:id/discovery', authenticateToken, requireStaff, nasFlag, 
   }
 });
 
+// --- Plan-only maintenance windows ------------------------------------------
+const { validateMaintenancePlan } = require('./lib/router-maintenance');
+
+app.get('/api/devices/maintenance/windows', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT w.id, w.title, w.notes, w.starts_at, w.ends_at, w.timezone, w.status,
+        w.approval_status, w.approved_by, w.approved_at,
+        w.created_at, w.updated_at,
+        COALESCE(json_agg(json_build_object(
+          'id', t.id, 'deviceId', t.device_id, 'deviceName', d.name,
+          'ipAddress', d.ip_address, 'taskType', t.task_type,
+          'executionStatus', t.execution_status, 'executionError', t.execution_error,
+          'operationId', t.operation_id
+        ) ORDER BY d.name, t.task_type) FILTER (WHERE t.id IS NOT NULL), '[]'::json) AS tasks
+      FROM router_maintenance_windows w
+      LEFT JOIN router_maintenance_tasks t ON t.window_id = w.id AND t.tenant_id = w.tenant_id
+      LEFT JOIN mikrotik_devices d ON d.id = t.device_id AND d.tenant_id = t.tenant_id
+      WHERE w.tenant_id = $1
+      GROUP BY w.id
+      ORDER BY w.starts_at DESC
+      LIMIT 100
+    `, [req.tenant.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('List maintenance windows failed:', err);
+    res.status(500).json({ error: 'Failed to list maintenance windows' });
+  }
+});
+
+app.post('/api/devices/maintenance/windows', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  const validation = validateMaintenancePlan(req.body || {});
+  if (!validation.ok) return res.status(400).json({ error: validation.error });
+  const {
+    title: cleanTitle, notes: cleanNotes, startsAt: start, endsAt: end,
+    timezone: zone, tasks: normalizedTasks, deviceIds
+  } = validation;
+  let client = null;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    // Serialize plan creation while checking overlaps to prevent concurrent
+    // requests from scheduling the same router into overlapping windows.
+    await client.query('LOCK TABLE router_maintenance_tasks IN SHARE ROW EXCLUSIVE MODE');
+    const owned = await client.query(
+      'SELECT id FROM mikrotik_devices WHERE tenant_id = $1 AND id = ANY($2::uuid[])',
+      [req.tenant.id, deviceIds]
+    );
+    if (owned.rows.length !== deviceIds.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'One or more selected routers were not found in this tenant' });
+    }
+    const overlap = await client.query(`
+      SELECT w.id, w.title
+      FROM router_maintenance_tasks t
+      JOIN router_maintenance_windows w ON w.id = t.window_id AND w.tenant_id = t.tenant_id
+      WHERE t.tenant_id = $1 AND t.device_id = ANY($2::uuid[])
+        AND w.status = 'planned' AND w.starts_at < $4 AND w.ends_at > $3
+      LIMIT 1
+    `, [req.tenant.id, deviceIds, start.toISOString(), end.toISOString()]);
+    if (overlap.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: `A selected router already has an overlapping maintenance window: ${overlap.rows[0].title}` });
+    }
+    const inserted = await client.query(`
+      INSERT INTO router_maintenance_windows
+        (tenant_id, title, notes, starts_at, ends_at, timezone, created_by)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      RETURNING id, title, notes, starts_at, ends_at, timezone, status, created_at
+    `, [req.tenant.id, cleanTitle, cleanNotes,
+      start.toISOString(), end.toISOString(), zone, req.user.id || null]);
+    const window = inserted.rows[0];
+    for (const task of normalizedTasks) {
+      await client.query(`
+        INSERT INTO router_maintenance_tasks (window_id, tenant_id, device_id, task_type)
+        VALUES ($1, $2, $3, $4)
+      `, [window.id, req.tenant.id, task.deviceId, task.taskType]);
+    }
+    await client.query('COMMIT');
+    res.status(201).json({ ...window, tasks: normalizedTasks });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Create maintenance window failed:', err);
+    res.status(500).json({ error: 'Failed to create maintenance window' });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+// Approval is a separate, administrator-only decision. Approval records intent;
+// it does not dispatch or enqueue router commands. The execution worker is a
+// separate, explicitly gated rollout stage.
+app.post('/api/devices/maintenance/windows/:id/approve', authenticateToken, requireRole('admin'), nasFlag, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const windowResult = await client.query(`
+      SELECT id, starts_at, ends_at, status, approval_status, approved_by, approved_at
+      FROM router_maintenance_windows
+      WHERE id = $1 AND tenant_id = $2
+      FOR UPDATE
+    `, [req.params.id, req.tenant.id]);
+    const window = windowResult.rows[0];
+    if (!window || window.status !== 'planned') {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Planned maintenance window not found' });
+    }
+    if (window.approval_status === 'approved') {
+      await client.query('COMMIT');
+      return res.json({ id: window.id, approval_status: 'approved', approved_by: window.approved_by,
+        approved_at: window.approved_at, alreadyApproved: true,
+        message: 'Already approved. No router commands have been dispatched.' });
+    }
+    if (new Date(window.starts_at) <= new Date() || new Date(window.ends_at) <= new Date()) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Expired maintenance windows cannot be approved' });
+    }
+    const taskCheck = await client.query(
+      'SELECT COUNT(*)::int AS total FROM router_maintenance_tasks WHERE window_id = $1 AND tenant_id = $2',
+      [window.id, req.tenant.id]
+    );
+    if (!taskCheck.rows[0] || taskCheck.rows[0].total < 1) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'A maintenance window must contain at least one router task' });
+    }
+    const approved = await client.query(`
+      UPDATE router_maintenance_windows
+      SET approval_status = 'approved', approved_by = $3, approved_at = NOW(), updated_at = NOW()
+      WHERE id = $1 AND tenant_id = $2 AND status = 'planned' AND approval_status = 'pending'
+      RETURNING id, approval_status, approved_by, approved_at
+    `, [window.id, req.tenant.id, req.user.id]);
+    await client.query('COMMIT');
+    return res.json({ ...approved.rows[0], message: 'Approval recorded. Scheduling and router execution are not enabled yet.' });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Approve maintenance window failed:', err);
+    return res.status(500).json({ error: 'Failed to approve maintenance window' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/devices/maintenance/windows/:id/cancel', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const selected = await client.query(`
+      SELECT id, status FROM router_maintenance_windows
+      WHERE id = $1 AND tenant_id = $2
+      FOR UPDATE
+    `, [req.params.id, req.tenant.id]);
+    if (!selected.rows.length || selected.rows[0].status !== 'planned') {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Planned maintenance window not found' });
+    }
+    const active = await client.query(`
+      SELECT COUNT(*)::int AS total
+      FROM router_maintenance_tasks
+      WHERE window_id = $1 AND tenant_id = $2
+        AND execution_status IN ('running', 'awaiting_verification')
+    `, [req.params.id, req.tenant.id]);
+    if (active.rows[0].total > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'This window has a task in progress or awaiting recovery verification and can no longer be cancelled safely.' });
+    }
+    const result = await client.query(`
+      UPDATE router_maintenance_windows
+      SET status = 'cancelled', updated_at = NOW()
+      WHERE id = $1 AND tenant_id = $2 AND status = 'planned'
+      RETURNING id, status, updated_at
+    `, [req.params.id, req.tenant.id]);
+    await client.query('COMMIT');
+    return res.json(result.rows[0]);
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    console.error('Cancel maintenance window failed:', err);
+    return res.status(500).json({ error: 'Failed to cancel maintenance window' });
+  } finally {
+    client.release();
+  }
+});
+
+// --- Read-only fleet firmware inventory -------------------------------------
+app.get('/api/devices/maintenance/inventory', authenticateToken, requireStaff, nasFlag, async (req, res) => {
+  try {
+    const [countResult, deviceResult] = await Promise.all([
+      pool.query('SELECT COUNT(*)::int AS total FROM mikrotik_devices WHERE tenant_id = $1', [req.tenant.id]),
+      pool.query(`
+        SELECT id, name, ip_address, model, wg_enabled, wg_tunnel_ip,
+          api_enabled, api_port, api_username, api_password
+        FROM mikrotik_devices
+        WHERE tenant_id = $1
+        ORDER BY name ASC
+        LIMIT 200
+      `, [req.tenant.id])
+    ]);
+    const devices = deviceResult.rows;
+    const inventory = new Array(devices.length);
+    let cursor = 0;
+    const worker = async () => {
+      while (true) {
+        const index = cursor++;
+        if (index >= devices.length) return;
+        const device = devices[index];
+        try {
+          const firmware = await routerosService.runAction(device, 'checkUpgrade');
+          inventory[index] = {
+            deviceId: device.id,
+            name: device.name,
+            ipAddress: device.ip_address,
+            model: device.model || null,
+            wireguard: Boolean(device.wg_enabled),
+            tunnelIp: device.wg_tunnel_ip || null,
+            reachable: true,
+            ...firmware
+          };
+        } catch (err) {
+          inventory[index] = {
+            deviceId: device.id,
+            name: device.name,
+            ipAddress: device.ip_address,
+            model: device.model || null,
+            wireguard: Boolean(device.wg_enabled),
+            tunnelIp: device.wg_tunnel_ip || null,
+            reachable: false,
+            status: 'unreachable',
+            installedVersion: null,
+            latestVersion: null,
+            channel: null,
+            updateAvailable: null,
+            checkedAt: new Date().toISOString(),
+            error: String(err.message || 'Firmware check failed').slice(0, 300)
+          };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, devices.length) }, () => worker()));
+    res.json({
+      checkedAt: new Date().toISOString(),
+      total: countResult.rows[0].total,
+      scanned: inventory.length,
+      truncated: countResult.rows[0].total > inventory.length,
+      devices: inventory
+    });
+  } catch (err) {
+    console.error('Router maintenance inventory failed:', err);
+    res.status(500).json({ error: 'Failed to build router maintenance inventory' });
+  }
+});
+
 // --- Actions -----------------------------------------------------------------
 
 app.post('/api/devices/:id/actions', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  let operationId = null;
   try {
     const device = await getOwnedDevice(req.params.id, req.tenant.id);
     if (!device) return res.status(404).json({ error: 'Device not found' });
 
     const { action, params } = req.body || {};
+    const actionParams = params && typeof params === 'object' ? params : {};
+    const auditedActions = new Set(['reboot', 'installUpgrade', 'rename', 'portSet', 'capsmanConfigSet', 'kickClient']);
+    const allowedParamKeys = {
+      rename: ['name'], portSet: ['port', 'disabled'],
+      capsmanConfigSet: ['id', 'ssid', 'channel', 'country', 'txPower'],
+      kickClient: ['mac']
+    };
+    const safeParams = {};
+    for (const key of (allowedParamKeys[action] || [])) {
+      const value = actionParams[key];
+      if (['string', 'number', 'boolean'].includes(typeof value)) safeParams[key] = String(value).slice(0, 160);
+    }
 
-    // Firmware install is irreversible on the router — snapshot first
-    if (action === 'installUpgrade' && params && params.confirm === true) {
+    if (auditedActions.has(action)) {
+      const inserted = await pool.query(`
+        INSERT INTO router_operations (tenant_id, device_id, actor_id, actor_name, action, parameters)
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb) RETURNING id
+      `, [req.tenant.id, device.id, req.user.id || null,
+        req.user.username || req.user.email || null, action, JSON.stringify(safeParams)]);
+      operationId = inserted.rows[0].id;
+      await pool.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, 'requested', '{}'::jsonb)
+      `, [operationId, req.tenant.id]);
+    }
+
+    // Firmware install is irreversible on the router — snapshot first.
+    if (action === 'installUpgrade' && actionParams.confirm === true) {
       try {
         await saveSnapshot(device, { label: 'pre-upgrade', source: 'pre-change', createdBy: req.user.id, tenantId: req.tenant.id });
       } catch (snapErr) {
-        return res.status(409).json({ error: 'Pre-upgrade snapshot failed, upgrade refused: ' + snapErr.message });
+        if (operationId) {
+          await pool.query(`UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1 WHERE id = $2 AND tenant_id = $3`,
+            ['Pre-upgrade snapshot failed: ' + snapErr.message, operationId, req.tenant.id]);
+          await pool.query(`INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details) VALUES ($1, $2, 'failed', $3::jsonb)`,
+            [operationId, req.tenant.id, JSON.stringify({ reason: 'pre-upgrade snapshot failed' })]);
+        }
+        return res.status(409).json({ error: 'Pre-upgrade snapshot failed, upgrade refused: ' + snapErr.message, operationId });
       }
     }
 
-    const result = await routerosService.runAction(device, action, params || {});
+    let result;
+    try {
+      result = await routerosService.runAction(device, action, actionParams);
+      if (action === 'rename' && result.ok) {
+        await pool.query('UPDATE mikrotik_devices SET name = $1, updated_at = NOW() WHERE id = $2', [result.name, device.id]);
+      }
+    } catch (actionErr) {
+      if (operationId) {
+        await pool.query(`UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1 WHERE id = $2 AND tenant_id = $3`,
+          [String(actionErr.message || 'Router action failed').slice(0, 1000), operationId, req.tenant.id]);
+        await pool.query(`INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details) VALUES ($1, $2, 'failed', $3::jsonb)`,
+          [operationId, req.tenant.id, JSON.stringify({ error: String(actionErr.message || 'Router action failed').slice(0, 500) })]);
+      }
+      throw actionErr;
+    }
 
-    if (action === 'rename' && result.ok) {
-      await pool.query('UPDATE mikrotik_devices SET name = $1, updated_at = NOW() WHERE id = $2', [result.name, device.id]);
+    if (operationId) {
+      const dispatched = ['reboot', 'installUpgrade'].includes(action) && result.sent === true;
+      const status = dispatched ? 'dispatched' : 'succeeded';
+      const summary = { sent: result.sent === true, ok: result.ok === true, note: result.note || null };
+      let operationTrackingWarning = null;
+      let client = null;
+      try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        await client.query(`
+          UPDATE router_operations
+          SET status = $1, dispatched_at = CASE WHEN $1 = 'dispatched' THEN NOW() ELSE dispatched_at END,
+              completed_at = CASE WHEN $1 = 'succeeded' THEN NOW() ELSE completed_at END,
+              result_summary = $2::jsonb
+          WHERE id = $3 AND tenant_id = $4
+        `, [status, JSON.stringify(summary), operationId, req.tenant.id]);
+        await client.query(`
+          INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+          VALUES ($1, $2, $3, $4::jsonb)
+        `, [operationId, req.tenant.id, status, JSON.stringify(summary)]);
+        if (dispatched) {
+          await enqueueJob(client, {
+            jobKey: 'router_recovery_check',
+            tenantId: req.tenant.id,
+            payload: { action, deviceId: device.id, operationId },
+            idempotencyKey: `router-recovery:${operationId}`,
+            availableAt: new Date(Date.now() + 10000),
+            maxAttempts: 10
+          });
+        }
+        await client.query('COMMIT');
+      } catch (trackingErr) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        // The router command may already have run. Preserve that fact and
+        // never turn it into an apparent action failure that invites a retry.
+        console.error('Router operation tracking update failed:', trackingErr);
+        operationTrackingWarning = 'Router action was sent, but durable recovery verification could not be scheduled. Check live system health and operation history; do not repeat the command.';
+        try {
+          await pool.query(`
+            UPDATE router_operations
+            SET status = 'dispatched', dispatched_at = COALESCE(dispatched_at, NOW()),
+                result_summary = $1::jsonb,
+                verification_message = $2
+            WHERE id = $3 AND tenant_id = $4 AND status IN ('requested', 'dispatched')
+          `, [JSON.stringify(summary), operationTrackingWarning, operationId, req.tenant.id]);
+          await pool.query(`
+            INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+            VALUES ($1, $2, 'verification_enqueue_failed', $3::jsonb)
+          `, [operationId, req.tenant.id, JSON.stringify({ message: operationTrackingWarning })]);
+        } catch (fallbackErr) {
+          console.error('Router operation fallback audit failed:', fallbackErr);
+        }
+      } finally {
+        if (client) client.release();
+      }
+      return res.json({ ...result, operationId, ...(operationTrackingWarning ? { operationTrackingWarning } : {}) });
     }
 
     res.json(result);
   } catch (err) {
-    res.status(routerErrorStatus(err)).json({ error: err.message });
+    if (operationId) {
+      try {
+        await pool.query(`UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1
+          WHERE id = $2 AND tenant_id = $3 AND status = 'requested'`,
+        [String(err.message || 'Router action failed').slice(0, 1000), operationId, req.tenant.id]);
+      } catch (auditErr) { console.error('Failed to finalize router operation audit:', auditErr); }
+    }
+    res.status(routerErrorStatus(err)).json({ error: err.message, operationId });
   }
 });
 
@@ -2750,13 +3541,62 @@ app.get('/api/devices/:id/config/:section', authenticateToken, requireStaff, nas
 });
 
 app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('admin', 'operator'), nasFlag, async (req, res) => {
+  let operationId = null;
   try {
     const device = await getOwnedDevice(req.params.id, req.tenant.id);
     if (!device) return res.status(404).json({ error: 'Device not found' });
 
-    const { op, id, attrs, autoRevertMinutes } = req.body || {};
-    const sectionDef = routerosService.CONFIG_SECTIONS[req.params.section];
-    if (!sectionDef) return res.status(400).json({ error: `Unknown config section '${req.params.section}'` });
+    const { op, id, attrs = {}, autoRevertMinutes } = req.body || {};
+    const section = req.params.section;
+    const sectionDef = routerosService.CONFIG_SECTIONS[section];
+    if (!sectionDef) return res.status(400).json({ error: `Unknown config section '${section}'` });
+    if (!['add', 'set', 'remove'].includes(op)) return res.status(400).json({ error: 'Invalid configuration operation' });
+    if (!attrs || typeof attrs !== 'object' || Array.isArray(attrs)) return res.status(400).json({ error: 'Configuration attributes must be an object' });
+    if (op === 'remove' && !sectionDef.removePath) return res.status(400).json({ error: 'remove is not allowed on this configuration section' });
+    if (op === 'add' && !sectionDef.addPath) return res.status(400).json({ error: 'add is not allowed on this configuration section' });
+    if (op === 'set' && !sectionDef.setPath) return res.status(400).json({ error: 'set is not allowed on this configuration section' });
+    if (op === 'remove' && Object.keys(attrs).length) return res.status(400).json({ error: 'remove does not accept configuration attributes' });
+    if (autoRevertMinutes !== undefined && (!Number.isFinite(Number(autoRevertMinutes)) || Number(autoRevertMinutes) < 0 || Number(autoRevertMinutes) > 120)) {
+      return res.status(400).json({ error: 'autoRevertMinutes must be between 0 and 120' });
+    }
+
+    // Validate and persist only the same allowlisted scalar attributes the
+    // RouterOS service will send. No credentials/private keys enter the audit.
+    const allowedKeys = op === 'add' ? (sectionDef.addKeys || []) : (op === 'set' ? (sectionDef.setKeys || []) : []);
+    const safeParameters = { section, op };
+    for (const [key, value] of Object.entries(attrs)) {
+      if (!allowedKeys.includes(key)) return res.status(400).json({ error: `Attribute '${key}' is not allowed on this section` });
+      if (!['string', 'number', 'boolean'].includes(typeof value)) return res.status(400).json({ error: `Attribute '${key}' must be a scalar value` });
+      if (key !== 'comment') safeParameters[`attr_${key}`] = String(value).slice(0, 500);
+    }
+    if (['set', 'remove'].includes(op) && (!id || !/^\*[0-9A-Fa-f]+$/.test(String(id)))) {
+      return res.status(400).json({ error: 'Valid RouterOS item id is required for set/remove' });
+    }
+    if (['set', 'remove'].includes(op)) safeParameters.itemId = String(id).slice(0, 100);
+    // Reuse the service's validation for allowlisted keys, control characters and length limits.
+    routerosService.buildAttrWords(sectionDef, op === 'remove' ? 'set' : op, op === 'remove' ? {} : attrs);
+
+    const auditClient = await pool.connect();
+    try {
+      await auditClient.query('BEGIN');
+      const inserted = await auditClient.query(`
+        INSERT INTO router_operations (tenant_id, device_id, actor_id, actor_name, action, parameters)
+        VALUES ($1, $2, $3, $4, 'configMutation', $5::jsonb)
+        RETURNING id
+      `, [req.tenant.id, device.id, req.user.id || null,
+        req.user.username || req.user.email || null, JSON.stringify(safeParameters)]);
+      operationId = inserted.rows[0].id;
+      await auditClient.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, 'requested', $3::jsonb)
+      `, [operationId, req.tenant.id, JSON.stringify({ section, op })]);
+      await auditClient.query('COMMIT');
+    } catch (auditErr) {
+      try { await auditClient.query('ROLLBACK'); } catch (_) {}
+      throw auditErr;
+    } finally {
+      auditClient.release();
+    }
 
     // Safe-mode style protection: risky sections get a pre-change snapshot and
     // an auto-revert deadline unless the caller explicitly opts out (0).
@@ -2770,38 +3610,110 @@ app.post('/api/devices/:id/config/:section', authenticateToken, requireRole('adm
     if (wantsRevert) {
       try {
         preChangeBackup = await saveSnapshot(device, {
-          label: `pre-change:${req.params.section}:${op}`,
+          label: `pre-change:${section}:${op}`,
           source: 'pre-change', createdBy: req.user.id, tenantId: req.tenant.id
         });
       } catch (snapErr) {
-        return res.status(409).json({ error: 'Pre-change snapshot failed, change refused (safe mode): ' + snapErr.message });
+        await pool.query(`
+          UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1
+          WHERE id = $2 AND tenant_id = $3 AND status = 'requested'
+        `, [(`Pre-change snapshot failed; configuration change was refused: ${snapErr.message}`).slice(0, 1000), operationId, req.tenant.id]);
+        await pool.query(`
+          INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+          VALUES ($1, $2, 'failed', $3::jsonb)
+        `, [operationId, req.tenant.id, JSON.stringify({ reason: 'pre-change snapshot failed' })]);
+        return res.status(409).json({ error: 'Pre-change snapshot failed, change refused (safe mode): ' + snapErr.message, operationId });
       }
     }
 
     let result;
     try {
-      result = await routerosService.mutateConfigSection(device, req.params.section, { op, id, attrs });
+      result = await routerosService.mutateConfigSection(device, section, { op, id, attrs });
     } catch (err) {
-      // The change failed — don't leave a pointless revert job armed
       if (preChangeBackup) {
         await pool.query('DELETE FROM config_revert_jobs WHERE backup_id = $1 AND status = $2', [preChangeBackup.meta.id, 'pending']);
       }
+      await pool.query(`
+        UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1
+        WHERE id = $2 AND tenant_id = $3 AND status = 'requested'
+      `, [String(err.message || 'Router configuration change failed').slice(0, 1000), operationId, req.tenant.id]);
+      await pool.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, 'failed', $3::jsonb)
+      `, [operationId, req.tenant.id, JSON.stringify({ error: String(err.message || 'Router configuration change failed').slice(0, 500) })]);
       throw err;
     }
 
+    let rollbackScheduleWarning = null;
     if (preChangeBackup) {
-      revertJob = await createRevertJob({
-        tenantId: req.tenant.id, deviceId: device.id, backupId: preChangeBackup.meta.id,
-        reason: `${req.params.section}/${op} change`, minutes: revertMinutes, createdBy: req.user.id
-      });
+      try {
+        revertJob = await createRevertJob({
+          tenantId: req.tenant.id, deviceId: device.id, backupId: preChangeBackup.meta.id,
+          reason: `${section}/${op} change`, minutes: revertMinutes, createdBy: req.user.id
+        });
+      } catch (revertErr) {
+        // The router mutation succeeded. Report it as such and surface the
+        // rollback scheduling failure instead of implying the mutation failed.
+        rollbackScheduleWarning = String(revertErr.message || 'Could not schedule automatic rollback').slice(0, 500);
+      }
     }
 
-    res.json({ ...result, revertJob });
+    const summary = {
+      ok: true, section, op,
+      preChangeBackupId: preChangeBackup ? preChangeBackup.meta.id : null,
+      revertJobId: revertJob ? revertJob.id : null,
+      rollbackScheduleWarning
+    };
+    let finalizeClient = null;
+    try {
+      finalizeClient = await pool.connect();
+      await finalizeClient.query('BEGIN');
+      await finalizeClient.query(`
+        UPDATE router_operations SET status = 'succeeded', completed_at = NOW(), result_summary = $1::jsonb,
+          verification_message = $2
+        WHERE id = $3 AND tenant_id = $4 AND status = 'requested'
+      `, [JSON.stringify(summary), rollbackScheduleWarning, operationId, req.tenant.id]);
+      await finalizeClient.query(`
+        INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+        VALUES ($1, $2, 'succeeded', $3::jsonb)
+      `, [operationId, req.tenant.id, JSON.stringify(summary)]);
+      await finalizeClient.query('COMMIT');
+    } catch (auditErr) {
+      if (finalizeClient) { try { await finalizeClient.query('ROLLBACK'); } catch (_) {} }
+      console.error('Configuration mutation succeeded but audit finalization failed:', auditErr);
+      rollbackScheduleWarning = rollbackScheduleWarning || 'Configuration changed, but the final audit status could not be saved. Refresh operation history before retrying.';
+      // Retry the status write independently. Never return an apparent router
+      // mutation failure after the RouterOS command has already succeeded.
+      try {
+        await pool.query(`
+          UPDATE router_operations SET status = 'succeeded', completed_at = NOW(),
+            result_summary = $1::jsonb, verification_message = $2
+          WHERE id = $3 AND tenant_id = $4 AND status = 'requested'
+        `, [JSON.stringify({ ...summary, auditWarning: rollbackScheduleWarning }), rollbackScheduleWarning, operationId, req.tenant.id]);
+        await pool.query(`
+          INSERT INTO router_operation_events (operation_id, tenant_id, event_type, details)
+          VALUES ($1, $2, 'succeeded', $3::jsonb)
+        `, [operationId, req.tenant.id, JSON.stringify({ ...summary, auditWarning: rollbackScheduleWarning })]);
+      } catch (fallbackErr) {
+        console.error('Configuration operation fallback audit failed:', fallbackErr);
+      }
+    } finally {
+      if (finalizeClient) finalizeClient.release();
+    }
+
+    res.json({ ...result, revertJob, operationId, ...(rollbackScheduleWarning ? { operationWarning: rollbackScheduleWarning } : {}) });
   } catch (err) {
-    res.status(routerErrorStatus(err)).json({ error: err.message });
+    if (operationId) {
+      try {
+        await pool.query(`
+          UPDATE router_operations SET status = 'failed', completed_at = NOW(), error_message = $1
+          WHERE id = $2 AND tenant_id = $3 AND status = 'requested'
+        `, [String(err.message || 'Configuration operation failed').slice(0, 1000), operationId, req.tenant.id]);
+      } catch (auditErr) { console.error('Failed to finalize configuration operation audit:', auditErr); }
+    }
+    res.status(routerErrorStatus(err)).json({ error: err.message, operationId });
   }
 });
-
 // --- Config backups, diff, restore --------------------------------------------
 
 app.get('/api/devices/:id/backups', authenticateToken, requireStaff, nasFlag, async (req, res) => {
@@ -3016,14 +3928,41 @@ app.get('/api/devices/:id/terminal-sessions', authenticateToken, requireStaff, n
 // EXPIRY CRON (manual trigger)
 // ===========================================================================
 app.post('/api/expiry-cron', authenticateToken, requireRole('admin'), async (req, res) => {
+  const tenantId = req.tenant && req.tenant.id;
+  if (!tenantId) {
+    return res.status(403).json({ error: 'A valid tenant context is required to run expiry automation' });
+  }
+
   try {
-    const { execFileSync } = require('child_process');
+    const { execFile } = require('child_process');
     const scriptPath = require('path').join(__dirname, 'scripts', 'expiry-cron.js');
-    execFileSync('node', [scriptPath], { stdio: 'pipe', timeout: 30000, encoding: 'utf8' });
-    res.json({ success: true, message: 'Expiry cron executed' });
+
+    // The API is tenant-admin accessible, so it must never inherit the
+    // CLI's trusted all-tenant mode. Pass the authenticated tenant explicitly.
+    const result = await new Promise((resolve, reject) => {
+      execFile('node', [scriptPath], {
+        env: tenantScopedEnvironment(process.env, tenantId),
+        timeout: 30000,
+        maxBuffer: 1024 * 1024,
+        encoding: 'utf8'
+      }, (err, stdout, stderr) => {
+        if (err) {
+          err.stdout = stdout;
+          err.stderr = stderr;
+          return reject(err);
+        }
+        resolve({ stdout, stderr });
+      });
+    });
+
+    res.json({
+      success: true,
+      message: 'Expiry automation executed for this tenant',
+      output: result.stdout
+    });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Expiry cron failed: ' + err.message });
+    console.error('Tenant expiry automation failed:', err.message, err.stderr || '');
+    res.status(500).json({ error: 'Expiry automation failed. Check the server automation logs.' });
   }
 });
 

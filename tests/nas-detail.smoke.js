@@ -103,7 +103,7 @@ async function throwsCodeAsync(fn, code) {
   // --- Action whitelist ----------------------------------------------------------------
   check('action whitelist is exactly the documented set',
     [...svc.ACTION_WHITELIST].sort().join(',') ===
-    ['capsmanConfigSet', 'checkUpgrade', 'installUpgrade', 'kickClient', 'poeStatus', 'reboot', 'rename', 'portSet'].sort().join(','));
+    ['capsmanConfigSet', 'checkUpgrade', 'installUpgrade', 'kickClient', 'poeStatus', 'reboot', 'rename', 'portSet', 'systemHealth'].sort().join(','));
   check('unknown action rejected before any connection',
     await throwsCodeAsync(() => svc.runAction(plainDevice, 'rmrf', {}), 'bad_request'));
 
