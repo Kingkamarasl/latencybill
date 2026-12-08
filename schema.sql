@@ -648,8 +648,9 @@ CREATE TABLE IF NOT EXISTS platform_staff (
     role VARCHAR(20) NOT NULL DEFAULT 'support', -- owner | support | finance | content
     mfa_secret_enc TEXT,
     mfa_enabled BOOLEAN NOT NULL DEFAULT false,
+    mfa_enabled_at TIMESTAMP WITH TIME ZONE,
     status VARCHAR(20) NOT NULL DEFAULT 'active',
-    failed_login_count INTEGER NOT NULL DEFAULT 0,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
     locked_until TIMESTAMP WITH TIME ZONE,
     last_login_at TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),

@@ -321,6 +321,9 @@ const { isBlockedImpersonationRequest } = require('./lib/impersonation');
 const { RbacService } = require('./lib/rbac');
 const { createPlatformAdminRouter } = require('./routes/platform/auth');
 const { createPlatformSystemRouter } = require('./routes/platform/system');
+const { registerPlatformAutomationRoutes } = require('./routes/platform/automation');
+const { registerPlatformPaymentIntegrationRoutes } = require('./routes/platform/payment-integrations');
+const { makePlatformGuards } = require('./routes/platform/guards');
 
 const platformConfig = platformCfg();
 const platformAuditService = new PlatformAuditService(pool);
@@ -367,6 +370,22 @@ app.use('/api/platform/system', createPlatformSystemRouter({
   pool, authService: platformAuthService, rbac: rbacService, featureFlags, auditSink: platformAuditSink
 }));
 console.log('⚙️ Platform System (fleet, alerts, bandwidth, support, flags, stats): mounted (flag: platform_admin)');
+
+// Platform Admin — automation operations console
+const automationRouter = express.Router();
+registerPlatformAutomationRoutes(automationRouter, {
+  pool, auditService: platformAuditService, guards: makePlatformGuards({ authService: platformAuthService, rbac: rbacService })
+});
+app.use('/api/platform/automation', automationRouter);
+console.log('🤖 Platform Automation (jobs, queue, observability): mounted (flag: platform_admin)');
+
+// Platform Admin — payment integrations
+const paymentRouter = express.Router();
+registerPlatformPaymentIntegrationRoutes(paymentRouter, {
+  pool, auditService: platformAuditService, guards: makePlatformGuards({ authService: platformAuthService, rbac: rbacService })
+});
+app.use('/api/platform/payment-integrations', paymentRouter);
+console.log('💳 Platform Payment Integrations: mounted (flag: platform_admin)');
 
 // ===========================================================================
 app.post('/api/auth/login', async (req, res) => {
