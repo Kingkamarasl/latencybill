@@ -1,6 +1,6 @@
 import axios, { AxiosError } from 'axios';
 import {
-  type User, type Customer, type Plan, type Device, type Session,
+  type User, type Customer, type Plan, type Device, type Session, type ConnectedUser, type CustomerActivityResponse,
   type Invoice, type Payment, type Voucher, type VoucherBatch, type Reseller, type Stats,
   type SupportTicket, type NetworkAlert, type BandwidthSnapshot,
   type DeviceHealth, type WireguardOnboarding,
@@ -76,6 +76,16 @@ export const disconnectCustomer = (id: string) =>
   api.post(`/api/customers/${id}/disconnect`);
 export const coaCustomer = (id: string, rateLimit: string) =>
   api.post(`/api/customers/${id}/coa`, { rate_limit: rateLimit });
+export const setCustomerAccess = (id: string, blocked: boolean, reason?: string) =>
+  api.post<{ customer: Customer; blocked: boolean; sessionsAttempted: number; sessionsDisconnected: number; sessionsFailed: number }>(
+    `/api/customers/${id}/access`, { blocked, reason }
+  );
+export const getCustomerActivity = (id: string, limit = 50) =>
+  api.get<CustomerActivityResponse>(`/api/customers/${id}/activity`, { params: { limit } });
+export const listConnectedUsers = (search?: string) =>
+  api.get<ConnectedUser[]>('/api/network/connected-users', { params: { search } });
+export const disconnectSession = (id: string) =>
+  api.post<{ success: boolean; sessionId: string; message: string }>(`/api/sessions/${id}/disconnect`);
 export const expiringSoon = (days?: string) =>
   api.get<Customer[]>('/api/expiring-soon', { params: { days } });
 
@@ -95,6 +105,10 @@ export const createRouterMaintenanceWindow = (data: {
 }) => api.post<RouterMaintenanceWindow>('/api/devices/maintenance/windows', data);
 export const cancelRouterMaintenanceWindow = (id: string) =>
   api.post<{ id: string; status: string; updated_at: string }>(`/api/devices/maintenance/windows/${id}/cancel`, {});
+export const approveRouterMaintenanceWindow = (id: string) =>
+  api.post<{ id: string; approval_status: 'approved'; approved_by: string; approved_at: string; message: string }>(
+    `/api/devices/maintenance/windows/${id}/approve`, {}
+  );
 export const createDevice = (data: any) => api.post<Device>('/api/devices', data);
 export const updateDevice = (id: string, data: any) => api.patch<Device>(`/api/devices/${id}`, data);
 export const getDeviceHealth = (id: string) => api.get<DeviceHealth>(`/api/devices/${id}/health`);
